@@ -449,3 +449,4 @@ async function upload() {
 3. **过期类型**: 支持 `day`、`hour`、`minute`、`forever`、`count`
 4. **CORS**: 直传模式下，S3 需要配置正确的 CORS 策略
 5. **重试机制**: 建议实现上传失败重试逻辑
+6. **认证**: 关闭游客上传（`open_upload=0`）时，调 FileCodeBox 的预签名接口要带 `Authorization: Bearer <token>` 或 `X-Upload-Grant: <grant_code>`，直传 S3 的 `PUT` 请求不要带。用临时授权码时，只在代理上传（`PUT /presign/upload/proxy/{upload_id}`）或直传确认（`POST /presign/upload/confirm/{upload_id}`）时扣一次

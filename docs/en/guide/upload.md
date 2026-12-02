@@ -167,6 +167,17 @@ curl -X POST "http://localhost:12345/share/text/" \
   -H "Authorization: Bearer xxx.xxx.xxx" \
   -F "text=This is the text content to share"
 ```
+
+When guest upload is disabled, you can also pass a temporary upload grant from the admin in the `X-Upload-Grant` header:
+
+```bash
+# Upload file with a temporary upload grant
+curl -X POST "http://localhost:12345/share/file/" \
+  -H "X-Upload-Grant: <grant-code>" \
+  -F "file=@/path/to/file.pdf"
+```
+
+For chunked and presigned uploads, send `X-Upload-Grant` on every request to FileCodeBox (not on direct `PUT` requests to object storage). One use is counted when the share code is created. When `open_upload=1`, the header is ignored and no uses are counted.
 :::
 
 
@@ -369,6 +380,7 @@ await fetch(`/chunk/upload/complete/${upload_id}`, {
 | 404 | Upload session not found | `upload_id` invalid or expired | Re-initialize upload |
 | 400 | Invalid chunk index | `chunk_index` out of range | Check if chunk index is correct |
 | 400 | Incomplete chunks | Chunk count insufficient when completing upload | Ensure all chunks are uploaded |
+| 403 | Invalid temporary upload grant | Code is wrong, expired, out of uses, or revoked | Ask the admin for a new grant |
 
 ### Rate Limiting
 

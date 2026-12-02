@@ -165,6 +165,16 @@ In some cases, you may need to temporarily disable upload functionality:
 }
 ```
 
+### Temporary Upload Grants
+
+When guest upload is disabled (`open_upload=0`), admins can create temporary upload grants via `/admin/upload-grants` with an expiry and a use limit.
+
+- `expires_in` accepts 60 seconds to 30 days (default 1 day). `max_uses` must be at least 1 (default 1).
+- The database stores only the SHA-256 hash and `code_hint` (first and last 4 characters). The plaintext code is shown once on creation.
+- Grant uploads still go through `upload_size`, file type, storage quota, and IP rate checks.
+- Call `DELETE /admin/upload-grants/{id}` to revoke a grant. Expired grants are deleted by the scheduled cleanup task.
+- MCP uploads do not accept grants. If saving the file fails after a use is counted, the use is not returned.
+
 ## Reverse Proxy Security Configuration
 
 In production environments, Nginx or other reverse proxy servers are typically used. Here are security configuration recommendations:
