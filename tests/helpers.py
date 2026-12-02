@@ -7,24 +7,24 @@ from tortoise import Tortoise
 
 from core.settings import settings
 
-# Mirrors core.database.get_db_config() but with an in-memory SQLite database
-# and no WAL/startup-lock specifics, so tests never touch the real data dir's DB.
-MEMORY_DB_CONFIG = {
-    "connections": {
-        "default": {
-            "engine": "tortoise.backends.sqlite",
-            "credentials": {"file_path": ":memory:"},
-        }
-    },
-    "apps": {
-        "models": {
-            "models": ["apps.base.models"],
-            "default_connection": "default",
-        }
-    },
-    "use_tz": False,
-    "timezone": "Asia/Shanghai",
-}
+def memory_db_config() -> dict:
+    """Return a fresh dict each call; Tortoise mutates the first connections dict in place."""
+    return {
+        "connections": {
+            "default": {
+                "engine": "tortoise.backends.sqlite",
+                "credentials": {"file_path": ":memory:"},
+            }
+        },
+        "apps": {
+            "models": {
+                "models": ["apps.base.models"],
+                "default_connection": "default",
+            }
+        },
+        "use_tz": False,
+        "timezone": "Asia/Shanghai",
+    }
 
 
 class SettingsOverrideMixin:
@@ -44,7 +44,7 @@ async def init_memory_db():
     import apps.base.config as config_module
 
     config_module._config_cached_until = 0.0
-    await Tortoise.init(config=MEMORY_DB_CONFIG)
+    await Tortoise.init(config=memory_db_config())
     await Tortoise.generate_schemas()
 
 

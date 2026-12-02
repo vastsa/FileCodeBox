@@ -6,7 +6,7 @@ import pytest
 from tortoise import Tortoise
 
 from core.database import execute_migrations
-from tests.helpers import MEMORY_DB_CONFIG, close_db
+from tests.helpers import close_db, memory_db_config
 
 EXPECTED = [f"migrations_{i:03d}.py" for i in range(1, 9)]
 
@@ -22,7 +22,7 @@ async def fresh_db():
     config_module._config_cached_until = 0.0
     if Tortoise._inited:
         await Tortoise.close_connections()  # 清掉前一个用例的 :memory: 连接
-    await Tortoise.init(config=MEMORY_DB_CONFIG)
+    await Tortoise.init(config=memory_db_config())
     await Tortoise.get_connection("default").execute_script(
         "CREATE TABLE IF NOT EXISTS migrates ("
         "id INTEGER PRIMARY KEY AUTOINCREMENT, "
