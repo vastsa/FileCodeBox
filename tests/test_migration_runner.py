@@ -8,7 +8,7 @@ from tortoise import Tortoise
 from core.database import execute_migrations
 from tests.helpers import close_db, memory_db_config
 
-EXPECTED = [f"migrations_{i:03d}.py" for i in range(1, 9)]
+EXPECTED = [f"migrations_{i:03d}.py" for i in range(1, 10)]
 
 
 @pytest.fixture
@@ -60,9 +60,9 @@ class TestMigrationRunner:
         """部分已登记（模拟中途升级）：只执行缺口，顺序保持。"""
         conn = Tortoise.get_connection("default")
         await conn.execute_query("DELETE FROM migrates")
-        # 预登记 006/007/008（模拟已执行过末尾迁移的库），验证 runner 只跑缺口
-        # 001-005 且跳过已登记的 006/007/008（跳过语义 = 不再执行其 DDL）
-        for name in EXPECTED[-3:]:
+        # 预登记 006/007/008（模拟中途已执行过部分迁移的库），验证 runner 只跑缺口
+        # 001-005、009 且跳过已登记的 006/007/008（跳过语义 = 不再执行其 DDL）
+        for name in EXPECTED[5:8]:
             await conn.execute_query(
                 "INSERT INTO migrates (migration_file) VALUES (?)", [name]
             )
@@ -81,6 +81,7 @@ class TestMigrationRunner:
         }
         assert "filecodes" in tables          # 001 执行了
         assert "storagereservation" not in tables  # 006 被跳过（其 DDL 未执行）
+        assert "uploadgrant" in tables        # 009 执行了
 
     async def test_real_migrations_produce_expected_schema(self, fresh_db):
         """真实迁移链跑完后的 schema 抽查（与部署形态对齐）。"""
@@ -100,6 +101,7 @@ class TestMigrationRunner:
             "uploadchunk",
             "presignuploadsession",
             "storagereservation",
+            "uploadgrant",
             "migrates",
         } <= tables
 
@@ -107,7 +109,7 @@ class TestMigrationRunner:
         """迁移执行失败必须向上抛（启动失败可见），不能静默吞掉。"""
         import importlib
 
-        # 构造一个会失败的执行缺口：008 未登记，且其模块 migrate 抛错
+        # 构造一个会失败的执行缺口：最后一个迁移未登记，且其模块 migrate 抛错
         conn = Tortoise.get_connection("default")
         await conn.execute_query("DELETE FROM migrates")
         for name in EXPECTED[:-1]:
@@ -117,7 +119,7 @@ class TestMigrationRunner:
         real_import = importlib.import_module
 
         def fake_import(name):
-            if name.endswith("migrations_008"):
+            if name.endswith(EXPECTED[-1].removesuffix(".py")):
                 class FakeMod:
                     @staticmethod
                     async def migrate():
@@ -130,4 +132,4 @@ class TestMigrationRunner:
         with pytest.raises(RuntimeError, match="boom"):
             await execute_migrations()
         # 失败的迁移不得登记
-        assert "migrations_008.py" not in await _registered()
+        assert EXPECTED[-1] not in await _registered()

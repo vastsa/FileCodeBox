@@ -163,6 +163,7 @@ class ChunkUploadMetadataTests(unittest.TestCase):
                             expire_value=1, expire_style="day"
                         ),
                         ip="127.0.0.1",
+                        grant=None,
                     )
                     self.assertEqual(complete_result.detail["name"], "filecodebox.db")
 
