@@ -284,7 +284,7 @@ async def test_published_session_cannot_be_reused(db, storage, monkeypatch, dele
     assert error.value.status_code == 409
     with pytest.raises(HTTPException) as error:
         await views.complete_upload(
-            "up", views.CompleteUploadModel(expire_value=1, expire_style="day"), "127.0.0.1"
+            "up", views.CompleteUploadModel(expire_value=1, expire_style="day"), "127.0.0.1", None
         )
     assert error.value.status_code == 409
 

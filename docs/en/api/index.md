@@ -38,6 +38,16 @@ curl -X POST "http://localhost:12345/admin/login" \
 }
 ```
 
+### Temporary Upload Grant
+
+When guest upload is disabled (`open_upload=0`), upload endpoints also accept a temporary upload grant code:
+
+```
+X-Upload-Grant: <grant_code>
+```
+
+If both `X-Upload-Grant` and `Authorization` are sent, only `X-Upload-Grant` is checked (no fallback to `Authorization`).
+
 ## Share API
 
 ### Share Text
@@ -306,6 +316,52 @@ Get system configuration.
 **PATCH** `/admin/config/update`
 
 Update system configuration.
+
+### Create Temporary Upload Grant
+
+**POST** `/admin/upload-grants`
+
+Create a temporary upload grant. The plaintext `code` is only returned in this response.
+
+**Parameters (JSON):**
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| expires_in | integer | No | 86400 | Lifetime in seconds, 60 to 2592000 (30 days) |
+| max_uses | integer | No | 1 | Maximum uploads, at least 1 |
+| note | string | No | "" | Optional note, up to 100 characters |
+
+**Response Example:**
+
+```json
+{
+  "code": 200,
+  "message": "ok",
+  "detail": {
+    "id": 1,
+    "code": "aB3dE5fG7hI9jK1lM3nO5p",
+    "code_hint": "aB3d...nO5p",
+    "note": "Temporary upload for guest",
+    "expires_at": "2026-01-02T12:00:00+08:00",
+    "max_uses": 1,
+    "used_count": 0,
+    "created_at": "2026-01-01T12:00:00+08:00",
+    "is_active": true
+  }
+}
+```
+
+### List Temporary Upload Grants
+
+**GET** `/admin/upload-grants`
+
+Return all temporary upload grants ordered by `created_at` descending. Plaintext `code` is not returned; use `code_hint` and `note` to tell grants apart.
+
+### Revoke Temporary Upload Grant
+
+**DELETE** `/admin/upload-grants/{grant_id}`
+
+Delete a grant by ID. Returns 404 if not found.
 
 ## Error Response
 

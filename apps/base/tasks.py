@@ -13,6 +13,7 @@ from apps.base.models import (
     PresignUploadSession,
     StorageReservation,
     UploadChunk,
+    UploadGrant,
 )
 from apps.base.utils import ip_limit, get_chunk_file_path_name
 from apps.base.config import refresh_settings
@@ -37,6 +38,7 @@ async def delete_expire_files():
             await ip_limit["metadata"].remove_expired_ip()
             await ip_limit["upload"].remove_expired_ip()
             await StorageReservation.filter(expires_at__lte=await get_now()).delete()
+            await UploadGrant.filter(expires_at__lte=await get_now()).delete()
             expire_data = await FileCodes.filter(
                 Q(expired_at__lt=await get_now()) | Q(expired_count=0)
             ).all()

@@ -167,6 +167,17 @@ curl -X POST "http://localhost:12345/share/text/" \
   -H "Authorization: Bearer xxx.xxx.xxx" \
   -F "text=这是要分享的文本内容"
 ```
+
+关闭游客上传时，也可以用管理员创建的临时授权码，通过 `X-Upload-Grant` 请求头传入：
+
+```bash
+# 使用临时授权码上传文件
+curl -X POST "http://localhost:12345/share/file/" \
+  -H "X-Upload-Grant: <临时授权码>" \
+  -F "file=@/path/to/file.pdf"
+```
+
+分片上传和预签名上传要在每个发给服务端的请求里带上 `X-Upload-Grant`（直传对象存储的 `PUT` 请求不用带）。次数只在生成分享码时扣一次。如果开启了 `open_upload=1`，不会校验授权码，也不会扣次。
 :::
 
 ## 分片上传 API
@@ -368,6 +379,7 @@ await fetch(`/chunk/upload/complete/${upload_id}`, {
 | 404 | 上传会话不存在 | `upload_id` 无效或已过期 | 重新初始化上传 |
 | 400 | 无效的分片索引 | `chunk_index` 超出范围 | 检查分片索引是否正确 |
 | 400 | 分片不完整 | 完成上传时分片数量不足 | 确保所有分片都已上传 |
+| 403 | 临时授权码无效 | 授权码错误、已过期、次数用完或已被撤销 | 联系管理员重新生成 |
 
 ### 频率限制
 

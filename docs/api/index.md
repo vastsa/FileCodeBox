@@ -38,6 +38,16 @@ curl -X POST "http://localhost:12345/admin/login" \
 }
 ```
 
+### 临时上传授权码
+
+关闭游客上传（`open_upload=0`）时，上传接口除了管理员的 `Authorization`，也可以用临时上传授权码：
+
+```
+X-Upload-Grant: <grant_code>
+```
+
+同时传 `X-Upload-Grant` 和 `Authorization` 时，只校验 `X-Upload-Grant`，不回退到 `Authorization`。
+
 ## 分享接口
 
 ### 分享文本
@@ -306,6 +316,52 @@ curl -L "http://localhost:12345/share/select/?code=abc123" -o downloaded_file
 **PATCH** `/admin/config/update`
 
 更新系统配置信息。
+
+### 创建临时上传授权码
+
+**POST** `/admin/upload-grants`
+
+创建临时上传授权码。明文 `code` 只在这次响应里返回，之后查不到。
+
+**请求参数（JSON）：**
+
+| 参数名 | 类型 | 必填 | 默认值 | 描述 |
+|-------|------|------|--------|------|
+| expires_in | integer | 否 | 86400 | 有效期（秒），60 到 2592000（30 天） |
+| max_uses | integer | 否 | 1 | 允许上传次数，至少 1 次 |
+| note | string | 否 | "" | 备注，最多 100 字符 |
+
+**响应示例：**
+
+```json
+{
+  "code": 200,
+  "message": "ok",
+  "detail": {
+    "id": 1,
+    "code": "aB3dE5fG7hI9jK1lM3nO5p",
+    "code_hint": "aB3d...nO5p",
+    "note": "给访客临时上传",
+    "expires_at": "2026-01-02T12:00:00+08:00",
+    "max_uses": 1,
+    "used_count": 0,
+    "created_at": "2026-01-01T12:00:00+08:00",
+    "is_active": true
+  }
+}
+```
+
+### 获取临时上传授权码列表
+
+**GET** `/admin/upload-grants`
+
+按创建时间倒序返回所有临时上传授权码。列表里不返回明文 `code`，用 `code_hint` 和 `note` 区分。
+
+### 撤销临时上传授权码
+
+**DELETE** `/admin/upload-grants/{grant_id}`
+
+删除指定 ID 的授权码，不存在时返回 404。
 
 ## 错误响应
 

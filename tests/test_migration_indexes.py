@@ -8,7 +8,7 @@ from tortoise import Tortoise
 
 import apps.base.config as config_module
 from core.database import execute_migrations
-from tests.helpers import MEMORY_DB_CONFIG, close_db
+from tests.helpers import close_db, memory_db_config
 
 INDEXES = {
     "idx_filecodes_expired_at",
@@ -22,7 +22,7 @@ async def migrated_db():
     config_module._config_cached_until = 0.0
     if Tortoise._inited:
         await Tortoise.close_connections()
-    await Tortoise.init(config=MEMORY_DB_CONFIG)
+    await Tortoise.init(config=memory_db_config())
     conn = Tortoise.get_connection("default")
     await conn.execute_script(
         "CREATE TABLE IF NOT EXISTS migrates ("

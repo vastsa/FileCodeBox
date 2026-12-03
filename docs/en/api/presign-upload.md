@@ -387,3 +387,4 @@ console.log('Share code:', result.code)
 3. **Expiration types**: `day`, `hour`, `minute`, `forever`, `count`
 4. **CORS**: in direct mode, S3 must have a proper CORS policy configured
 5. **Retry**: implement upload retry logic on the client side for failed uploads
+6. **Authentication**: when guest upload is disabled (`open_upload=0`), send `Authorization: Bearer <token>` or `X-Upload-Grant: <grant_code>` on requests to FileCodeBox endpoints, not on the direct S3 `PUT` request. With an upload grant, one use is counted on `PUT /presign/upload/proxy/{upload_id}` (proxy mode) or `POST /presign/upload/confirm/{upload_id}` (direct mode)
