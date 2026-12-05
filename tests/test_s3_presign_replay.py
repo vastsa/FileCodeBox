@@ -1,10 +1,10 @@
 """Security regression: signed PUT URL must not overwrite a confirmed file."""
 import httpx
 import pytest
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from apps.base.models import PresignUploadSession, FileCodes
 from core.settings import settings
-from tests.test_s3_storage_moto import s3_storage  # noqa: F401
+from tests.test_s3_storage_moto import s3_storage as s3_storage
 from core.utils import get_now
 from core.storage.s3 import S3FileStorage
 
@@ -127,3 +127,43 @@ async def test_cancelled_legacy_session_retries_cleanup(initialized_client, s3_s
     await tasks.clean_expired_presign_sessions_once()
     assert not await s3_storage.file_exists(row.save_path)
     assert not await PresignUploadSession.filter(id=row.id).exists()
+
+
+@pytest.mark.asyncio
+async def test_sweep_removes_old_orphans_but_keeps_active_and_other_keys(initialized_client, s3_storage, monkeypatch):
+    from apps.base import tasks
+
+    init = await initialized_client.post(
+        "/presign/upload/init",
+        json={"file_name": "active.bin", "file_size": 7,
+              "expire_value": 1, "expire_style": "day"},
+    )
+    active_id = init.json()["detail"]["upload_id"]
+    orphan_key = "presign/staging/" + "a" * 32
+    active_key = f"presign/staging/{active_id}"
+    other_key = "presign/staging/other-application-object"
+    async with s3_storage._client() as s3:
+        for key in (orphan_key, active_key, other_key):
+            await s3.put_object(Bucket=s3_storage.bucket_name, Key=key, Body=b"payload")
+
+    original = S3FileStorage.list_stale_presign_uploads_page
+    recent, _ = await original(s3_storage, datetime.now(timezone.utc) - timedelta(days=1))
+    assert orphan_key not in recent
+    pages = []
+    async def include_recent(self, before, continuation=None):
+        if not pages:
+            keys, _ = await original(self, datetime.now(timezone.utc) + timedelta(minutes=1))
+            pages.extend(keys)
+        if continuation:
+            return pages[1:], None
+        return pages[:1], "second-page"
+
+    async def no_refresh():
+        pass
+
+    monkeypatch.setattr(tasks, "refresh_settings", no_refresh)
+    monkeypatch.setattr(S3FileStorage, "list_stale_presign_uploads_page", include_recent)
+    await tasks.clean_expired_presign_sessions_once()
+    assert not await s3_storage.file_exists(orphan_key)
+    assert await s3_storage.file_exists(active_key)
+    assert await s3_storage.file_exists(other_key)

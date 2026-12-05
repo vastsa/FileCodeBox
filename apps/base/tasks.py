@@ -155,6 +155,28 @@ async def clean_expired_presign_sessions_once():
         ).delete()
         await PresignUploadSession.filter(id=session.id, mode=session.mode).delete()
 
+    # A PUT may finish even after the terminal session has been removed. Sweep
+    # old, untracked staging keys; never remove one with any live session row.
+    # This requires ListBucket and does not remove noncurrent object versions.
+    try:
+        before = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)
+        continuation = None
+        while True:
+            keys, continuation = await storage.list_stale_presign_uploads_page(before, continuation)
+            for key in keys:
+                try:
+                    upload_id = key.removeprefix("presign/staging/")
+                    if not await PresignUploadSession.filter(upload_id=upload_id).exists():
+                        await storage.delete_file(StoredFile(
+                            file_path="presign/staging", uuid_file_name=upload_id
+                        ))
+                except Exception as e:
+                    logger.error(f"清理未跟踪直传暂存文件失败 key={key}: {e}")
+            if not continuation:
+                break
+    except Exception as e:
+        logger.error(f"清理未跟踪直传暂存文件失败: {e}")
+
 
 async def clean_expired_presign_sessions():
     while True:

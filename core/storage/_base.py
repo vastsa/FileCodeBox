@@ -10,6 +10,7 @@ from urllib.parse import quote
 from collections.abc import Callable
 from typing import Any
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 
@@ -173,6 +174,12 @@ class FileStorageInterface:
     async def get_file_size(self, save_path: str) -> int:
         """Return the actual object size; direct-upload backends must implement this."""
         raise NotImplementedError
+
+    async def list_stale_presign_uploads_page(
+        self, before: datetime, continuation: str | None = None
+    ) -> tuple[list[str], str | None]:
+        """Return a page of stale staging keys, when the backend supports listing."""
+        return [], None
 
     async def promote_presigned_upload(
         self, staged_key: str, final_key: str, *, expected_size: int

@@ -1,5 +1,7 @@
 from botocore.exceptions import ClientError
 import hashlib
+import re
+from datetime import datetime
 from core.logger import logger
 from typing import BinaryIO, Optional
 
@@ -324,6 +326,21 @@ class S3FileStorage(FileStorageInterface):
                     raise FileNotFoundError(save_path) from exc
                 raise
             return int(response["ContentLength"])
+
+    async def list_stale_presign_uploads_page(
+        self, before: datetime, continuation: str | None = None
+    ) -> tuple[list[str], str | None]:
+        params = {"Bucket": self.bucket_name, "Prefix": "presign/staging/"}
+        if continuation:
+            params["ContinuationToken"] = continuation
+        async with self._client() as s3:
+            response = await s3.list_objects_v2(**params)
+        keys = [
+            obj["Key"] for obj in response.get("Contents", [])
+            if re.fullmatch(r"presign/staging/[0-9a-f]{32}", obj["Key"])
+            and obj["LastModified"] < before
+        ]
+        return keys, response.get("NextContinuationToken")
 
     async def promote_presigned_upload(
         self, staged_key: str, final_key: str, *, expected_size: int

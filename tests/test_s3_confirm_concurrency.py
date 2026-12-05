@@ -8,7 +8,7 @@ import pytest
 from apps.base.models import FileCodes, PresignUploadSession, StorageReservation
 from apps.base.services import FileUploadService
 from core.storage.s3 import S3FileStorage
-from tests.test_s3_storage_moto import s3_storage  # noqa: F401
+from tests.test_s3_storage_moto import s3_storage as s3_storage
 from core.utils import get_now
 
 

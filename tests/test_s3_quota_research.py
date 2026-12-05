@@ -5,7 +5,7 @@ import pytest
 from apps.base.models import FileCodes, PresignUploadSession
 from core.settings import settings
 from core.storage.s3 import S3FileStorage
-from tests.test_s3_storage_moto import s3_storage  # noqa: F401
+from tests.test_s3_storage_moto import s3_storage as s3_storage
 
 
 @pytest.mark.asyncio
