@@ -100,57 +100,66 @@ async def clean_incomplete_uploads():
             await asyncio.sleep(3600)
 
 
+async def clean_expired_presign_sessions_once():
+    await refresh_settings()
+    storage: FileStorageInterface = storages[settings.file_storage]()
+    now = await get_now()
+    expired_sessions = await PresignUploadSession.filter(
+        expires_at__lt=now
+    ).all()
+    for session in expired_sessions:
+        if session.mode == "confirming":
+            # No safe lease/fencing exists yet. Do not delete an active
+            # confirmation or discard evidence after a worker crash.
+            continue
+        if session.mode == "proxy":
+            await StorageReservation.filter(token=f"presign:{session.upload_id}").delete()
+            await PresignUploadSession.filter(id=session.id, mode="proxy").delete()
+            continue
+        # A PUT started before expiry can finish later. Retain the row
+        # for a grace period and retry failed deletes on the next pass.
+        if session.expires_at >= now - datetime.timedelta(hours=1):
+            continue
+        if session.mode in {"direct", "cancelled", "rejected"}:
+            claimed = await PresignUploadSession.filter(
+                id=session.id, mode=session.mode
+            ).update(mode="cleaning")
+            if not claimed:
+                continue
+            session.mode = "cleaning"
+        if session.mode not in {"cleaning", "complete"}:
+            continue
+        try:
+            staged_key = FileUploadService.presign_staging_path(session.upload_id)
+            await storage.delete_file(StoredFile(
+                file_path=os.path.dirname(staged_key),
+                uuid_file_name=os.path.basename(staged_key),
+            ))
+            if session.mode == "cleaning":
+                # Legacy direct PUTs used the final path; published files
+                # must never be removed by session cleanup.
+                final_dir = os.path.dirname(session.save_path)
+                final_name = os.path.basename(session.save_path)
+                published = await FileCodes.filter(
+                    file_path=final_dir, uuid_file_name=final_name
+                ).exists()
+                if not published:
+                    await storage.delete_file(StoredFile(
+                        file_path=final_dir, uuid_file_name=final_name
+                    ))
+        except Exception as e:
+            logger.error(f"清理过期直传文件失败 upload_id={session.upload_id}: {e}")
+            continue
+        await StorageReservation.filter(
+            token=f"presign:{session.upload_id}"
+        ).delete()
+        await PresignUploadSession.filter(id=session.id, mode=session.mode).delete()
+
+
 async def clean_expired_presign_sessions():
     while True:
         try:
-            await refresh_settings()
-            storage: FileStorageInterface = storages[settings.file_storage]()
-            now = await get_now()
-            expired_sessions = await PresignUploadSession.filter(
-                expires_at__lt=now
-            ).all()
-            for session in expired_sessions:
-                if session.mode == "direct":
-                    try:
-                        staged_key = FileUploadService.presign_staging_path(
-                            session.upload_id
-                        )
-                        if await storage.file_exists(staged_key):
-                            # New direct-upload sessions write only to staging.
-                            await storage.delete_file(
-                                StoredFile(
-                                    file_path=os.path.dirname(staged_key),
-                                    uuid_file_name=os.path.basename(staged_key),
-                                )
-                            )
-                        else:
-                            # Backward compatibility with pre-staging sessions:
-                            # their presigned PUT targeted session.save_path.
-                            # Never delete a file already published as a share.
-                            final_dir = os.path.dirname(session.save_path)
-                            final_name = os.path.basename(session.save_path)
-                            published = await FileCodes.filter(
-                                file_path=final_dir,
-                                uuid_file_name=final_name,
-                            ).exists()
-                            if not published and await storage.file_exists(
-                                session.save_path
-                            ):
-                                await storage.delete_file(
-                                    StoredFile(
-                                        file_path=final_dir,
-                                        uuid_file_name=final_name,
-                                    )
-                                )
-                    except Exception as e:
-                        logger.error(
-                            "清理过期直传文件失败 "
-                            f"upload_id={session.upload_id}: {e}"
-                        )
-                await StorageReservation.filter(
-                    token=f"presign:{session.upload_id}"
-                ).delete()
-                await session.delete()
+            await clean_expired_presign_sessions_once()
         except Exception as e:
             logger.error(f"清理过期预签名会话异常: {e}")
         finally:

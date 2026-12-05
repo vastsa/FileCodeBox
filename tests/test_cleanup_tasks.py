@@ -159,7 +159,7 @@ class CleanExpiredPresignSessionsTests(_OneRoundMixin, unittest.TestCase):
                     mode="direct",
                     expire_value=1,
                     expire_style="day",
-                    expires_at=now - datetime.timedelta(seconds=1),
+                    expires_at=now - datetime.timedelta(hours=2),
                 )
                 proxy_session = await PresignUploadSession.create(
                     upload_id="presign-proxy",

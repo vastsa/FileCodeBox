@@ -20,6 +20,7 @@ from apps.base.local_share import build_local_ref_download, is_local_ref
 from apps.base.models import FileCodes, PresignUploadSession, UploadChunk
 from apps.base.quota import release_storage, reserve_storage
 from apps.base.utils import build_file_path, get_expire_info
+from core.utils import get_now
 
 import uuid
 
@@ -373,7 +374,7 @@ class FileUploadService:
         # Atomic claim: only one request may promote and publish this upload.
         # "confirming" fits the pre-existing VARCHAR(10) mode column.
         claimed = await PresignUploadSession.filter(
-            id=session.id, mode="direct"
+            id=session.id, mode="direct", expires_at__gt=await get_now()
         ).update(mode="confirming")
         if claimed != 1:
             raise HTTPException(409, "上传确认正在处理或已完成")
@@ -391,12 +392,14 @@ class FileUploadService:
                     storage, os.path.dirname(staged_key), os.path.basename(staged_key),
                     context="预签名确认：配额不足临时文件清理", upload_id=session.upload_id,
                 )
-                await session.delete()
+                await PresignUploadSession.filter(id=session.id, mode="confirming").update(mode="rejected")
                 await release_storage(token)
                 raise
 
             try:
                 actual_size = await storage.get_file_size(staged_key)
+            except FileNotFoundError as exc:
+                raise HTTPException(404, "文件未上传或上传失败") from exc
             except Exception as exc:
                 logger.warning(
                     "预签名确认：无法读取暂存对象大小 upload_id=%s",
@@ -409,7 +412,7 @@ class FileUploadService:
                     storage, os.path.dirname(staged_key), os.path.basename(staged_key),
                     context="预签名确认：暂存对象大小不符", upload_id=session.upload_id,
                 )
-                await session.delete()
+                await PresignUploadSession.filter(id=session.id, mode="confirming").update(mode="rejected")
                 await release_storage(token)
                 raise HTTPException(400, "实际文件大小与声明不符或超过限制")
 
@@ -427,11 +430,17 @@ class FileUploadService:
                 raise HTTPException(503, "无法安全完成上传，请稍后重试") from exc
 
             try:
-                code = await FileUploadService.create_file_record(
-                    session.file_name, actual_size,
-                    os.path.dirname(session.save_path),
-                    session.expire_value, session.expire_style,
-                )
+                async with in_transaction():
+                    code = await FileUploadService.create_file_record(
+                        session.file_name, actual_size,
+                        os.path.dirname(session.save_path),
+                        session.expire_value, session.expire_style,
+                    )
+                    updated = await PresignUploadSession.filter(
+                        id=session.id, mode="confirming"
+                    ).update(mode="complete")
+                    if updated != 1:
+                        raise RuntimeError("confirmation claim lost")
             except Exception:
                 await rollback_saved_file(
                     storage, os.path.dirname(session.save_path),
@@ -440,7 +449,6 @@ class FileUploadService:
                 )
                 raise
 
-            await session.delete()
             await release_storage(token)
             # Cleanup is best-effort: the final object and share already exist.
             # Keep upload TTL short; staging leftovers also need periodic sweeping.
@@ -452,7 +460,7 @@ class FileUploadService:
         finally:
             # A temporary HEAD/copy/database error must not strand the session
             # in "confirming" and make the operation permanently unretryable.
-            # After successful confirmation the row is already deleted.
+            # Completed and rejected rows remain for post-expiry cleanup.
             await PresignUploadSession.filter(
                 id=session.id, mode="confirming"
             ).update(mode="direct")

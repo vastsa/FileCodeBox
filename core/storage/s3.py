@@ -317,7 +317,12 @@ class S3FileStorage(FileStorageInterface):
         be verified. In particular, do not fall back to a list/existence test.
         """
         async with self._client() as s3:
-            response = await s3.head_object(Bucket=self.bucket_name, Key=save_path)
+            try:
+                response = await s3.head_object(Bucket=self.bucket_name, Key=save_path)
+            except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
+                    raise FileNotFoundError(save_path) from exc
+                raise
             return int(response["ContentLength"])
 
     async def promote_presigned_upload(
