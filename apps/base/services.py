@@ -104,6 +104,11 @@ class FileUploadService:
         return storages[settings.file_storage]()
 
     @staticmethod
+    def presign_staging_path(upload_id: str) -> str:
+        """Untrusted PUT destination, disjoint from final share keys."""
+        return f"presign/staging/{upload_id}"
+
+    @staticmethod
     async def generate_file_path(
         file_name: str, upload_id: str | None = None
     ) -> tuple[str, str, str, str, str]:
@@ -359,56 +364,98 @@ class FileUploadService:
 
     @staticmethod
     async def confirm_direct_upload(session: PresignUploadSession) -> str:
-        """预签名直传确认：配额 → 文件存在性 → 建记录 → 会话清理。
+        """Promote validated S3 staged content to an independent final key.
 
-        预留失败说明配额已耗尽，此时清理远端临时文件与会话后原样抛出。
+        Only the staging key is writable with the presigned PUT URL. S3's
+        conditional copy checks the source ETag against the inspected object
+        and the destination is verified before a share record is created.
         """
+        # Atomic claim: only one request may promote and publish this upload.
+        # "confirming" fits the pre-existing VARCHAR(10) mode column.
+        claimed = await PresignUploadSession.filter(
+            id=session.id, mode="direct"
+        ).update(mode="confirming")
+        if claimed != 1:
+            raise HTTPException(409, "上传确认正在处理或已完成")
+
         try:
-            await reserve_storage(
-                f"presign:{session.upload_id}",
-                session.file_size,
-                ttl_seconds=PRESIGN_SESSION_EXPIRES,
-            )
-        except HTTPException:
+            token = f"presign:{session.upload_id}"
+            staged_key = FileUploadService.presign_staging_path(session.upload_id)
             storage = FileUploadService._storage()
             try:
-                if await storage.file_exists(session.save_path):
-                    await storage.delete_file(
-                        StoredFile(
-                            file_path=os.path.dirname(session.save_path),
-                            uuid_file_name=os.path.basename(session.save_path),
-                        )
-                    )
-            finally:
+                await reserve_storage(
+                    token, session.file_size, ttl_seconds=PRESIGN_SESSION_EXPIRES
+                )
+            except HTTPException:
+                await rollback_saved_file(
+                    storage, os.path.dirname(staged_key), os.path.basename(staged_key),
+                    context="预签名确认：配额不足临时文件清理", upload_id=session.upload_id,
+                )
                 await session.delete()
-                await release_storage(f"presign:{session.upload_id}")
-            raise
+                await release_storage(token)
+                raise
 
-        storage = FileUploadService._storage()
-        if not await storage.file_exists(session.save_path):
-            raise HTTPException(404, "文件未上传或上传失败")
+            try:
+                actual_size = await storage.get_file_size(staged_key)
+            except Exception as exc:
+                logger.warning(
+                    "预签名确认：无法读取暂存对象大小 upload_id=%s",
+                    session.upload_id, exc_info=True,
+                )
+                raise HTTPException(503, "无法验证上传文件大小，请稍后重试") from exc
 
-        try:
-            code = await FileUploadService.create_file_record(
-                session.file_name,
-                session.file_size,
-                os.path.dirname(session.save_path),
-                session.expire_value,
-                session.expire_style,
-            )
-        except Exception:
+            if actual_size != session.file_size or actual_size > settings.upload_size:
+                await rollback_saved_file(
+                    storage, os.path.dirname(staged_key), os.path.basename(staged_key),
+                    context="预签名确认：暂存对象大小不符", upload_id=session.upload_id,
+                )
+                await session.delete()
+                await release_storage(token)
+                raise HTTPException(400, "实际文件大小与声明不符或超过限制")
+
+            # The S3 implementation conditionally copies the inspected ETag and
+            # validates the final size; no signed PUT URL can write the final key.
+            try:
+                await storage.promote_presigned_upload(
+                    staged_key, session.save_path, expected_size=actual_size
+                )
+            except Exception as exc:
+                logger.warning(
+                    "预签名确认：暂存对象提升失败 upload_id=%s",
+                    session.upload_id, exc_info=True,
+                )
+                raise HTTPException(503, "无法安全完成上传，请稍后重试") from exc
+
+            try:
+                code = await FileUploadService.create_file_record(
+                    session.file_name, actual_size,
+                    os.path.dirname(session.save_path),
+                    session.expire_value, session.expire_style,
+                )
+            except Exception:
+                await rollback_saved_file(
+                    storage, os.path.dirname(session.save_path),
+                    os.path.basename(session.save_path),
+                    context="预签名确认：共享记录创建失败", upload_id=session.upload_id,
+                )
+                raise
+
+            await session.delete()
+            await release_storage(token)
+            # Cleanup is best-effort: the final object and share already exist.
+            # Keep upload TTL short; staging leftovers also need periodic sweeping.
             await rollback_saved_file(
-                storage,
-                os.path.dirname(session.save_path),
-                os.path.basename(session.save_path),
-                context="预签名确认：记录创建失败",
-                upload_id=session.upload_id,
+                storage, os.path.dirname(staged_key), os.path.basename(staged_key),
+                context="预签名确认：清理暂存对象", upload_id=session.upload_id,
             )
-            raise
-
-        await session.delete()
-        await release_storage(f"presign:{session.upload_id}")
-        return code
+            return code
+        finally:
+            # A temporary HEAD/copy/database error must not strand the session
+            # in "confirming" and make the operation permanently unretryable.
+            # After successful confirmation the row is already deleted.
+            await PresignUploadSession.filter(
+                id=session.id, mode="confirming"
+            ).update(mode="direct")
 
 
 def response_from_download(download: StoredDownload):

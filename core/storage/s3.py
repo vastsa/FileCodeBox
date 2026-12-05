@@ -292,7 +292,7 @@ class S3FileStorage(FileStorageInterface):
                     # 失败向调用方传播，保留会话供重试，不能当作清理成功。
                     await s3.delete_object(Bucket=self.bucket_name, Key=obj["Key"])
 
-    async def generate_presigned_upload_url(self, save_path: str, expires_in: int = 900) -> Optional[str]:
+    async def generate_presigned_upload_url(self, save_path: str, expires_in: int = 900, content_length: int | None = None) -> Optional[str]:
         """
         生成S3预签名上传URL
         :param save_path: 文件保存路径
@@ -305,9 +305,47 @@ class S3FileStorage(FileStorageInterface):
                 Params={
                     "Bucket": self.bucket_name,
                     "Key": save_path,
+                    **({"ContentLength": content_length} if content_length is not None else {}),
                 },
                 ExpiresIn=expires_in,
             )
+
+    async def get_file_size(self, save_path: str) -> int:
+        """Read authoritative object size, not the client-declared upload size.
+
+        HEAD errors propagate so confirmation fails closed if the size cannot
+        be verified. In particular, do not fall back to a list/existence test.
+        """
+        async with self._client() as s3:
+            response = await s3.head_object(Bucket=self.bucket_name, Key=save_path)
+            return int(response["ContentLength"])
+
+    async def promote_presigned_upload(
+        self, staged_key: str, final_key: str, *, expected_size: int
+    ) -> None:
+        """Conditionally copy staged object to a final, un-signed key.
+
+        CopySourceIfMatch closes the HEAD-to-copy source-change race on S3.
+        The signed PUT URL has permission for staged_key only.
+        """
+        async with self._client() as s3:
+            source = await s3.head_object(Bucket=self.bucket_name, Key=staged_key)
+            if int(source["ContentLength"]) != expected_size:
+                raise ValueError("staged object size changed before copy")
+            etag = source["ETag"]
+            await s3.copy_object(
+                Bucket=self.bucket_name,
+                Key=final_key,
+                CopySource={"Bucket": self.bucket_name, "Key": staged_key},
+                CopySourceIfMatch=etag,
+            )
+            try:
+                result = await s3.head_object(Bucket=self.bucket_name, Key=final_key)
+                if int(result["ContentLength"]) != expected_size:
+                    raise ValueError("promoted object size differs from validated size")
+            except Exception:
+                await s3.delete_object(Bucket=self.bucket_name, Key=final_key)
+                raise
 
     async def file_exists(self, save_path: str) -> bool:
         """
