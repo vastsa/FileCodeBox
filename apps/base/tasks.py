@@ -19,7 +19,7 @@ from apps.base.config import refresh_settings
 from core.logger import logger
 from core.settings import settings, data_root
 from core.storage import FileStorageInterface, StoredFile, storages
-from apps.base.services import stored_file_of
+from apps.base.services import FileUploadService, stored_file_of
 from apps.base.local_share import is_local_ref
 from core.utils import get_now
 
@@ -112,13 +112,36 @@ async def clean_expired_presign_sessions():
             for session in expired_sessions:
                 if session.mode == "direct":
                     try:
-                        if await storage.file_exists(session.save_path):
+                        staged_key = FileUploadService.presign_staging_path(
+                            session.upload_id
+                        )
+                        if await storage.file_exists(staged_key):
+                            # New direct-upload sessions write only to staging.
                             await storage.delete_file(
                                 StoredFile(
-                                    file_path=os.path.dirname(session.save_path),
-                                    uuid_file_name=os.path.basename(session.save_path),
+                                    file_path=os.path.dirname(staged_key),
+                                    uuid_file_name=os.path.basename(staged_key),
                                 )
                             )
+                        else:
+                            # Backward compatibility with pre-staging sessions:
+                            # their presigned PUT targeted session.save_path.
+                            # Never delete a file already published as a share.
+                            final_dir = os.path.dirname(session.save_path)
+                            final_name = os.path.basename(session.save_path)
+                            published = await FileCodes.filter(
+                                file_path=final_dir,
+                                uuid_file_name=final_name,
+                            ).exists()
+                            if not published and await storage.file_exists(
+                                session.save_path
+                            ):
+                                await storage.delete_file(
+                                    StoredFile(
+                                        file_path=final_dir,
+                                        uuid_file_name=final_name,
+                                    )
+                                )
                     except Exception as e:
                         logger.error(
                             "清理过期直传文件失败 "

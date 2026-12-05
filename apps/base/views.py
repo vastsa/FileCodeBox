@@ -564,6 +564,8 @@ async def _get_valid_session(
         await release_storage(f"presign:{upload_id}")
         raise HTTPException(404, "上传会话已过期")
     if expected_mode and session.mode != expected_mode:
+        if expected_mode == "direct" and session.mode == "confirming":
+            raise HTTPException(409, "上传正在确认中，请稍后重试")
         raise HTTPException(400, f"此会话不支持{expected_mode}模式")
     return session
 
@@ -592,7 +594,9 @@ async def presign_upload_init(
         )
         storage: FileStorageInterface = storages[settings.file_storage]()
         presigned_url = await storage.generate_presigned_upload_url(
-            save_path, PRESIGN_SESSION_EXPIRES
+            FileUploadService.presign_staging_path(upload_id),
+            PRESIGN_SESSION_EXPIRES,
+            content_length=data.file_size,
         )
         mode = "direct" if presigned_url else "proxy"
         proxy_urls = build_proxy_upload_urls(upload_id)
@@ -679,13 +683,17 @@ async def presign_upload_cancel(upload_id: str):
     if not session:
         raise HTTPException(404, "上传会话不存在")
 
+    if session.mode == "confirming":
+        raise HTTPException(409, "上传确认正在处理，暂时不能取消")
+
     if session.mode == "direct":
         storage: FileStorageInterface = storages[settings.file_storage]()
         try:
-            if await storage.file_exists(session.save_path):
+            staged_key = FileUploadService.presign_staging_path(upload_id)
+            if await storage.file_exists(staged_key):
                 temp_file_code = StoredFile(
-                    file_path=os.path.dirname(session.save_path),
-                    uuid_file_name=os.path.basename(session.save_path),
+                    file_path=os.path.dirname(staged_key),
+                    uuid_file_name=os.path.basename(staged_key),
                 )
                 await storage.delete_file(temp_file_code)
         except Exception:
