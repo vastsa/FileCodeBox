@@ -82,6 +82,8 @@ class PresignUploadSession(models.Model):
     file_size = fields.BigIntField()
     save_path = fields.CharField(max_length=512)
     mode = fields.CharField(max_length=10)  # "direct" 或 "proxy"
+    confirm_owner = fields.CharField(max_length=32, null=True)
+    result_file_id = fields.IntField(null=True)
     expire_value = fields.IntField(default=1)
     expire_style = fields.CharField(max_length=20, default="day")
     created_at = fields.DatetimeField(auto_now_add=True)

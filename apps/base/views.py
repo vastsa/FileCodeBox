@@ -15,6 +15,7 @@ from tortoise.expressions import Case, F, Q, When
 
 from apps.base.auth import share_required_login
 from apps.base.models import FileCodes, UploadChunk, PresignUploadSession
+from apps.base.presign_lock import presign_session_lock
 from apps.base.quota import release_storage, reserve_storage
 from apps.base.services import (
     PRESIGN_SESSION_EXPIRES,
@@ -652,7 +653,11 @@ async def presign_upload_proxy(
 )
 async def presign_upload_confirm(upload_id: str, ip: str = Depends(ip_limit["upload"])):
     """直传确认，客户端完成S3直传后调用获取分享码"""
-    session = await _get_valid_session(upload_id, expected_mode="direct")
+    session = await PresignUploadSession.filter(upload_id=upload_id).first()
+    if not session:
+        raise HTTPException(404, "上传会话不存在")
+    if session.mode == "proxy":
+        raise HTTPException(400, "此会话不支持direct模式")
     code = await FileUploadService.confirm_direct_upload(session)
     ip_limit["upload"].add_ip(ip)
     return APIResponse(detail={"code": code, "name": session.file_name})
@@ -683,34 +688,32 @@ async def presign_upload_status(upload_id: str):
 @presign_api.delete("/upload/{upload_id}", dependencies=[Depends(share_required_login)])
 async def presign_upload_cancel(upload_id: str):
     """取消上传会话"""
-    session = await PresignUploadSession.filter(upload_id=upload_id).first()
-    if not session:
-        raise HTTPException(404, "上传会话不存在")
-
-    if session.mode == "confirming":
-        raise HTTPException(409, "上传确认正在处理，暂时不能取消")
-
-    if session.mode == "direct":
-        claimed = await PresignUploadSession.filter(id=session.id, mode="direct").update(mode="cancelled")
-        if not claimed:
+    with presign_session_lock(upload_id) as acquired:
+        if not acquired:
             raise HTTPException(409, "上传确认正在处理，暂时不能取消")
-        storage: FileStorageInterface = storages[settings.file_storage]()
-        try:
-            staged_key = FileUploadService.presign_staging_path(upload_id)
-            if await storage.file_exists(staged_key):
-                temp_file_code = StoredFile(
+        session = await PresignUploadSession.filter(upload_id=upload_id).first()
+        if not session:
+            raise HTTPException(404, "上传会话不存在")
+        if session.mode in {"direct", "confirming"}:
+            claimed = await PresignUploadSession.filter(
+                id=session.id, mode=session.mode, confirm_owner=session.confirm_owner
+            ).update(mode="cancelled", confirm_owner=None)
+            if not claimed:
+                raise HTTPException(409, "上传确认状态已改变")
+            storage: FileStorageInterface = storages[settings.file_storage]()
+            try:
+                staged_key = FileUploadService.presign_staging_path(upload_id)
+                await storage.delete_file(StoredFile(
                     file_path=os.path.dirname(staged_key),
                     uuid_file_name=os.path.basename(staged_key),
-                )
-                await storage.delete_file(temp_file_code)
-        except Exception:
-            logger.warning("取消预签名会话：清理临时文件失败 upload_id=%s", upload_id, exc_info=True)
+                ))
+            except Exception:
+                logger.warning("取消预签名会话：清理临时文件失败 upload_id=%s", upload_id, exc_info=True)
+            await release_storage(f"presign:{upload_id}")
+            return APIResponse(detail={"message": "上传会话已取消"})
+
+        if session.mode != "proxy":
+            raise HTTPException(404, "上传会话不存在")
+        await session.delete()
         await release_storage(f"presign:{upload_id}")
         return APIResponse(detail={"message": "上传会话已取消"})
-
-    if session.mode != "proxy":
-        raise HTTPException(404, "上传会话不存在")
-
-    await session.delete()
-    await release_storage(f"presign:{upload_id}")
-    return APIResponse(detail={"message": "上传会话已取消"})

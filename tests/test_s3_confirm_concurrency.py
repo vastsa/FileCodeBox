@@ -1,5 +1,6 @@
 """Deterministic regression for S3 direct confirmation races (Moto only)."""
 import asyncio
+import uuid
 from datetime import timedelta
 
 import httpx
@@ -92,26 +93,27 @@ async def test_failed_promotion_releases_claim(initialized_client, s3_storage, m
 async def test_cancel_claim_blocks_confirmation(initialized_client, s3_storage, monkeypatch):
     upload_id = await start_upload(initialized_client)
     entered, release = asyncio.Event(), asyncio.Event()
-    original = S3FileStorage.file_exists
+    original = S3FileStorage.delete_file
 
-    async def delayed_exists(self, key):
+    async def delayed_delete(self, key):
         entered.set()
         await asyncio.wait_for(release.wait(), timeout=8)
         return await original(self, key)
 
-    monkeypatch.setattr(S3FileStorage, "file_exists", delayed_exists)
+    monkeypatch.setattr(S3FileStorage, "delete_file", delayed_delete)
     cancel = asyncio.create_task(initialized_client.delete(f"/presign/upload/{upload_id}"))
     try:
         await asyncio.wait_for(entered.wait(), timeout=8)
         confirm = await initialized_client.post(f"/presign/upload/confirm/{upload_id}")
-        assert confirm.status_code == 404
+        assert confirm.status_code == 409
     finally:
         release.set()
     assert (await cancel).status_code == 200
+    assert (await initialized_client.post(f"/presign/upload/confirm/{upload_id}")).status_code == 404
     assert await FileCodes.all().count() == 0
 
 
-async def test_expired_confirming_session_is_preserved(initialized_client, s3_storage, monkeypatch):
+async def test_expired_abandoned_confirmation_is_cleaned(initialized_client, s3_storage, monkeypatch):
     from apps.base import tasks
 
     upload_id = await start_upload(initialized_client)
@@ -124,8 +126,22 @@ async def test_expired_confirming_session_is_preserved(initialized_client, s3_st
 
     monkeypatch.setattr(tasks, "refresh_settings", no_refresh)
     await tasks.clean_expired_presign_sessions_once()
-    assert (await PresignUploadSession.get(upload_id=upload_id)).mode == "confirming"
-    assert await s3_storage.file_exists(f"presign/staging/{upload_id}")
+    assert not await PresignUploadSession.filter(upload_id=upload_id).exists()
+    assert not await s3_storage.file_exists(f"presign/staging/{upload_id}")
+
+
+async def test_cancel_abandoned_confirmation_clears_owner(initialized_client, s3_storage):
+    upload_id = await start_upload(initialized_client)
+    await PresignUploadSession.filter(upload_id=upload_id).update(
+        mode="confirming", confirm_owner=uuid.uuid4().hex
+    )
+    cancelled = await initialized_client.delete(f"/presign/upload/{upload_id}")
+    assert cancelled.status_code == 200
+    row = await PresignUploadSession.get(upload_id=upload_id)
+    assert row.mode == "cancelled" and row.confirm_owner is None
+    assert not await s3_storage.file_exists(f"presign/staging/{upload_id}")
+    assert (await initialized_client.post(f"/presign/upload/confirm/{upload_id}")).status_code == 404
+    assert await FileCodes.all().count() == 0
 
 
 async def test_expiration_sweep_does_not_interrupt_active_confirmation(initialized_client, s3_storage, monkeypatch):
@@ -175,4 +191,41 @@ async def test_record_failure_rolls_back_and_allows_retry(initialized_client, s3
     assert (await PresignUploadSession.get(upload_id=upload_id)).mode == "direct"
     monkeypatch.setattr(FileUploadService, "create_file_record", original)
     assert (await initialized_client.post(f"/presign/upload/confirm/{upload_id}")).status_code == 200
+    assert await FileCodes.all().count() == 1
+
+
+async def test_lost_owner_cannot_commit_or_reset_new_owner(initialized_client, s3_storage, monkeypatch):
+    upload_id = await start_upload(initialized_client)
+    original = S3FileStorage.promote_presigned_upload
+    new_owner = uuid.uuid4().hex
+
+    async def replace_owner(self, *args, **kwargs):
+        await original(self, *args, **kwargs)
+        await PresignUploadSession.filter(upload_id=upload_id).update(confirm_owner=new_owner)
+
+    monkeypatch.setattr(S3FileStorage, "promote_presigned_upload", replace_owner)
+    with pytest.raises(RuntimeError, match="confirmation claim lost"):
+        await initialized_client.post(f"/presign/upload/confirm/{upload_id}")
+    row = await PresignUploadSession.get(upload_id=upload_id)
+    assert row.mode == "confirming" and row.confirm_owner == new_owner
+    assert await FileCodes.all().count() == 0
+    monkeypatch.setattr(S3FileStorage, "promote_presigned_upload", original)
+    recovered = await initialized_client.post(f"/presign/upload/confirm/{upload_id}")
+    assert recovered.status_code == 200
+    assert await FileCodes.all().count() == 1
+
+
+@pytest.mark.parametrize("mode", ["confirming", "complete"])
+async def test_pre_migration_published_session_returns_existing_share(initialized_client, s3_storage, mode):
+    upload_id = await start_upload(initialized_client)
+    row = await PresignUploadSession.get(upload_id=upload_id)
+    directory, filename = row.save_path.rsplit("/", 1)
+    record = await FileCodes.create(
+        code="oldshare", file_path=directory, uuid_file_name=filename,
+        prefix="legacy", suffix=".bin", size=7,
+    )
+    await PresignUploadSession.filter(id=row.id).update(mode=mode, confirm_owner=None, result_file_id=None)
+    response = await initialized_client.post(f"/presign/upload/confirm/{upload_id}")
+    assert response.status_code == 200
+    assert response.json()["detail"]["code"] == record.code
     assert await FileCodes.all().count() == 1

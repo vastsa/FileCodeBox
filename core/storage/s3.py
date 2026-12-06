@@ -342,6 +342,21 @@ class S3FileStorage(FileStorageInterface):
         ]
         return keys, response.get("NextContinuationToken")
 
+    async def list_stale_presign_attempts_page(
+        self, before: datetime, continuation: str | None = None
+    ) -> tuple[list[str], str | None]:
+        params = {"Bucket": self.bucket_name, "Prefix": "presign/promoted/"}
+        if continuation:
+            params["ContinuationToken"] = continuation
+        async with self._client() as s3:
+            response = await s3.list_objects_v2(**params)
+        keys = [
+            obj["Key"] for obj in response.get("Contents", [])
+            if re.fullmatch(r"presign/promoted/[0-9a-f]{32}/[0-9a-f]{32}/[^/]+", obj["Key"])
+            and obj["LastModified"] < before
+        ]
+        return keys, response.get("NextContinuationToken")
+
     async def promote_presigned_upload(
         self, staged_key: str, final_key: str, *, expected_size: int
     ) -> None:

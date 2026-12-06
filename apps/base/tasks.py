@@ -21,6 +21,7 @@ from core.settings import settings, data_root
 from core.storage import FileStorageInterface, StoredFile, storages
 from apps.base.services import FileUploadService, stored_file_of
 from apps.base.local_share import is_local_ref
+from apps.base.presign_lock import presign_session_lock
 from core.utils import get_now
 
 async def delete_expire_files():
@@ -104,78 +105,106 @@ async def clean_expired_presign_sessions_once():
     await refresh_settings()
     storage: FileStorageInterface = storages[settings.file_storage]()
     now = await get_now()
-    expired_sessions = await PresignUploadSession.filter(
-        expires_at__lt=now
-    ).all()
-    for session in expired_sessions:
-        if session.mode == "confirming":
-            # No safe lease/fencing exists yet. Do not delete an active
-            # confirmation or discard evidence after a worker crash.
-            continue
-        if session.mode == "proxy":
-            await StorageReservation.filter(token=f"presign:{session.upload_id}").delete()
-            await PresignUploadSession.filter(id=session.id, mode="proxy").delete()
-            continue
-        # A PUT started before expiry can finish later. Retain the row
-        # for a grace period and retry failed deletes on the next pass.
-        if session.expires_at >= now - datetime.timedelta(hours=1):
-            continue
-        if session.mode in {"direct", "cancelled", "rejected"}:
-            claimed = await PresignUploadSession.filter(
-                id=session.id, mode=session.mode
-            ).update(mode="cleaning")
-            if not claimed:
+    expired_sessions = await PresignUploadSession.filter(expires_at__lt=now).all()
+    for snapshot in expired_sessions:
+        with presign_session_lock(snapshot.upload_id) as acquired:
+            if not acquired:
                 continue
-            session.mode = "cleaning"
-        if session.mode not in {"cleaning", "complete"}:
-            continue
-        try:
-            staged_key = FileUploadService.presign_staging_path(session.upload_id)
-            await storage.delete_file(StoredFile(
-                file_path=os.path.dirname(staged_key),
-                uuid_file_name=os.path.basename(staged_key),
-            ))
-            if session.mode == "cleaning":
-                # Legacy direct PUTs used the final path; published files
-                # must never be removed by session cleanup.
-                final_dir = os.path.dirname(session.save_path)
-                final_name = os.path.basename(session.save_path)
-                published = await FileCodes.filter(
-                    file_path=final_dir, uuid_file_name=final_name
-                ).exists()
-                if not published:
-                    await storage.delete_file(StoredFile(
+            session = await PresignUploadSession.filter(id=snapshot.id).first()
+            if not session or session.expires_at >= now:
+                continue
+            if session.mode == "proxy":
+                await StorageReservation.filter(token=f"presign:{session.upload_id}").delete()
+                await PresignUploadSession.filter(id=session.id, mode="proxy").delete()
+                continue
+            # Delay cleanup so a PUT started before URL expiry can finish.
+            if session.expires_at >= now - datetime.timedelta(hours=1):
+                continue
+            if session.mode == "confirming" and session.confirm_owner is None:
+                # Compatibility with sessions completed by a pre-migration
+                # worker whose final object was written to save_path.
+                legacy = await FileCodes.filter(
+                    file_path=os.path.dirname(session.save_path),
+                    uuid_file_name=os.path.basename(session.save_path),
+                ).first()
+                if legacy:
+                    changed = await PresignUploadSession.filter(
+                        id=session.id, mode="confirming", confirm_owner=None
+                    ).update(mode="complete", result_file_id=legacy.id)
+                    if not changed:
+                        continue
+                    session.mode = "complete"
+            if session.mode in {"direct", "confirming", "cancelled", "rejected"}:
+                changed = await PresignUploadSession.filter(
+                    id=session.id, mode=session.mode, confirm_owner=session.confirm_owner
+                ).update(mode="cleaning", confirm_owner=None)
+                if not changed:
+                    continue
+                session.mode = "cleaning"
+                session.confirm_owner = None
+            if session.mode not in {"cleaning", "complete"}:
+                continue
+            try:
+                staged_key = FileUploadService.presign_staging_path(session.upload_id)
+                await storage.delete_file(StoredFile(
+                    file_path=os.path.dirname(staged_key),
+                    uuid_file_name=os.path.basename(staged_key),
+                ))
+                if session.mode == "cleaning":
+                    final_dir = os.path.dirname(session.save_path)
+                    final_name = os.path.basename(session.save_path)
+                    published = await FileCodes.filter(
                         file_path=final_dir, uuid_file_name=final_name
-                    ))
-        except Exception as e:
-            logger.error(f"清理过期直传文件失败 upload_id={session.upload_id}: {e}")
-            continue
-        await StorageReservation.filter(
-            token=f"presign:{session.upload_id}"
-        ).delete()
-        await PresignUploadSession.filter(id=session.id, mode=session.mode).delete()
-
-    # A PUT may finish even after the terminal session has been removed. Sweep
-    # old, untracked staging keys; never remove one with any live session row.
-    # This requires ListBucket and does not remove noncurrent object versions.
-    try:
-        before = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)
-        continuation = None
-        while True:
-            keys, continuation = await storage.list_stale_presign_uploads_page(before, continuation)
-            for key in keys:
-                try:
-                    upload_id = key.removeprefix("presign/staging/")
-                    if not await PresignUploadSession.filter(upload_id=upload_id).exists():
+                    ).exists()
+                    if not published:
                         await storage.delete_file(StoredFile(
-                            file_path="presign/staging", uuid_file_name=upload_id
+                            file_path=final_dir, uuid_file_name=final_name
                         ))
-                except Exception as e:
-                    logger.error(f"清理未跟踪直传暂存文件失败 key={key}: {e}")
-            if not continuation:
-                break
-    except Exception as e:
-        logger.error(f"清理未跟踪直传暂存文件失败: {e}")
+            except Exception as e:
+                logger.error(f"清理过期直传文件失败 upload_id={session.upload_id}: {e}")
+                continue
+            await StorageReservation.filter(token=f"presign:{session.upload_id}").delete()
+            await PresignUploadSession.filter(
+                id=session.id, mode=session.mode, confirm_owner=session.confirm_owner
+            ).delete()
+
+    # S3 can complete an in-flight PUT/copy after a worker dies. Periodic
+    # scanning is necessary even after its session row has been removed.
+    before = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)
+    for attempts in (False, True):
+        try:
+            continuation = None
+            while True:
+                if attempts:
+                    keys, continuation = await storage.list_stale_presign_attempts_page(before, continuation)
+                else:
+                    keys, continuation = await storage.list_stale_presign_uploads_page(before, continuation)
+                for key in keys:
+                    try:
+                        parts = key.split("/")
+                        upload_id = parts[2]
+                        with presign_session_lock(upload_id) as acquired:
+                            if not acquired:
+                                continue
+                            session = await PresignUploadSession.filter(upload_id=upload_id).first()
+                            if not attempts and session is not None:
+                                continue
+                            if attempts:
+                                if session and session.mode == "confirming" and session.confirm_owner == parts[3]:
+                                    continue
+                                if await FileCodes.filter(
+                                    file_path=os.path.dirname(key), uuid_file_name=os.path.basename(key)
+                                ).exists():
+                                    continue
+                            await storage.delete_file(StoredFile(
+                                file_path=os.path.dirname(key), uuid_file_name=os.path.basename(key)
+                            ))
+                    except Exception as e:
+                        logger.error(f"清理未跟踪直传文件失败 key={key}: {e}")
+                if not continuation:
+                    break
+        except Exception as e:
+            logger.error(f"清理未跟踪直传文件失败: {e}")
 
 
 async def clean_expired_presign_sessions():

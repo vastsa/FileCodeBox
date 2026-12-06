@@ -25,9 +25,8 @@ async def test_presigned_put_replay_after_confirmation(initialized_client, s3_st
     assert detail["mode"] == "direct"
     upload_id = detail["upload_id"]
     session = await PresignUploadSession.get(upload_id=upload_id)
-    final_key = session.save_path
     staged_key = f"presign/staging/{upload_id}"
-    assert staged_key != final_key
+    assert staged_key != session.save_path
     async with httpx.AsyncClient() as http:
         first = await http.put(detail["upload_url"], content=original)
         assert first.status_code in (200, 201, 204), first.text
@@ -35,6 +34,8 @@ async def test_presigned_put_replay_after_confirmation(initialized_client, s3_st
         assert confirm.status_code == 200, confirm.text
         replay = await http.put(detail["upload_url"], content=replacement)
     assert replay.status_code in (200, 201, 204, 403, 404), replay.text
+    record = await FileCodes.get()
+    final_key = record.file_path + "/" + record.uuid_file_name
     async with s3_storage._client() as s3:
         obj = await s3.get_object(Bucket=s3_storage.bucket_name, Key=final_key)
         stored = await obj["Body"].read()
@@ -60,7 +61,8 @@ async def test_recreated_staging_is_cleaned_after_url_expiry(initialized_client,
         assert (await initialized_client.post(f"/presign/upload/confirm/{upload_id}")).status_code == 200
         assert (await http.put(detail["upload_url"], content=b"payload")).status_code == 200
     row = await PresignUploadSession.get(upload_id=upload_id)
-    final_key = row.save_path
+    record = await FileCodes.get()
+    final_key = record.file_path + "/" + record.uuid_file_name
     await PresignUploadSession.filter(id=row.id).update(expires_at=await get_now() - timedelta(hours=2))
 
     async def no_refresh():
