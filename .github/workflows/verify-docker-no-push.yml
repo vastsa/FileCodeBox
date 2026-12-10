@@ -1,0 +1,80 @@
+name: Verify Docker changes without publishing
+on:
+  push:
+    branches:
+      - 'verify/docker-no-push-20261210'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [node24, fail-fast, combined]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply the exact candidate Dockerfile changes
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          parent=bf8c85231521184d253ea87046bb28b7767422be
+          node24=94c655973b7b4e4187e2b3ef8ab8a9dbe505ed8c
+          fail_fast=b3454feb8eb7466b30bf8d61ca547858b6391829
+          git fetch --no-tags origin "$parent" "$node24" "$fail_fast"
+          if [[ "$VARIANT" == node24 || "$VARIANT" == combined ]]; then
+            git diff "$parent" "$node24" -- Dockerfile | git apply
+          fi
+          if [[ "$VARIANT" == fail-fast || "$VARIANT" == combined ]]; then
+            git diff "$parent" "$fail_fast" -- Dockerfile | git apply
+          fi
+          git diff --check
+          if [[ "$VARIANT" == node24 ]]; then
+            cmp Dockerfile <(git show "$node24:Dockerfile")
+          elif [[ "$VARIANT" == fail-fast ]]; then
+            cmp Dockerfile <(git show "$fail_fast:Dockerfile")
+          fi
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v3
+        if: matrix.variant == 'fail-fast'
+        with:
+          driver-opts: |
+            image=moby/buildkit:latest
+            network=host
+      - uses: docker/setup-buildx-action@v4
+        if: matrix.variant != 'fail-fast'
+        with:
+          driver-opts: |
+            image=moby/buildkit:latest
+            network=host
+      - uses: docker/build-push-action@v6
+        if: matrix.variant == 'node24'
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          outputs: type=cacheonly
+          provenance: false
+          build-args: |
+            APP_VERSION=2.9.1-verification
+            VCS_REF=7b670c17e7cd456d81e1b71216656201bf076f82
+            FRONTEND_2024_REF=580158a8986e62ed3d4a4c7b17b42ceaddf94d0d
+            FRONTEND_2023_REF=81ec1cb2b525d805064dafcdedc544ba1286e29b
+      - uses: docker/build-push-action@v7
+        if: matrix.variant != 'node24'
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          outputs: type=cacheonly
+          provenance: false
+          build-args: |
+            APP_VERSION=2.9.1-verification
+            VCS_REF=7b670c17e7cd456d81e1b71216656201bf076f82
+            FRONTEND_2024_REF=580158a8986e62ed3d4a4c7b17b42ceaddf94d0d
+            FRONTEND_2023_REF=81ec1cb2b525d805064dafcdedc544ba1286e29b
