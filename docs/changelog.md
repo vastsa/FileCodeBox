@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.9.1](https://github.com/vastsa/FileCodeBox/compare/v2.9.0...v2.9.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* show complete share expiration limit in errors ([#573](https://github.com/vastsa/FileCodeBox/issues/573)) ([cc0971f](https://github.com/vastsa/FileCodeBox/commit/cc0971f9dd5d693cc8c8e13f0d89aacf4dfbe69a))
+
 ## [2.9.0](https://github.com/vastsa/FileCodeBox/compare/v2.8.5...v2.9.0) (2026-11-16)
 
 
