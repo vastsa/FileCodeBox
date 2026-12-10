@@ -60,17 +60,10 @@ async def get_expire_info(
     now = await get_now()
     code = None
 
-    max_timedelta = (
-        datetime.timedelta(seconds=settings.max_save_seconds)
-        if settings.max_save_seconds > 0
-        else datetime.timedelta(days=7)
-    )
-    detail = (
-        await max_save_times_desc(settings.max_save_seconds)
-        if settings.max_save_seconds > 0
-        else "7天"
-    )
-    detail = f"限制最长时间为 {detail[0]}，可换用其他方式"
+    max_save_seconds = settings.max_save_seconds
+    if max_save_seconds <= 0:
+        max_save_seconds = 7 * 24 * 60 * 60
+    max_timedelta = datetime.timedelta(seconds=max_save_seconds)
 
     expire_styles = {
         "day": lambda: now + datetime.timedelta(days=expire_value),
@@ -89,7 +82,8 @@ async def get_expire_info(
         else:
             expired_at = result
         if expired_at and expired_at - now > max_timedelta:
-            raise HTTPException(status_code=403, detail=detail)
+            limit_zh, _ = await max_save_times_desc(max_save_seconds)
+            raise HTTPException(status_code=403, detail=f"{limit_zh}，可换用其他方式")
     else:
         expired_at = now + datetime.timedelta(days=1)
 
