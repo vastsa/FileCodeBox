@@ -58,7 +58,11 @@ def _stored(key: str) -> StoredFile:
 
 def _records(chunks: dict[int, bytes]) -> dict:
     return {
-        i: SimpleNamespace(chunk_hash=hashlib.sha256(d).hexdigest())
+        i: SimpleNamespace(
+            chunk_hash=hashlib.sha256(d).hexdigest(),
+            file_size=sum(map(len, chunks.values())),
+            chunk_size=len(chunks[0]),
+        )
         for i, d in chunks.items()
     }
 
@@ -136,17 +140,17 @@ class TestS3ChunkMerge:
     async def test_merge_success_roundtrip_then_cleanup(self, s3_storage):
         upload_id = "up01"
         save_path = "share/data/2026/01/01/up01/merged.bin"
-        parts = {0: b"AAAA", 1: b"BBBB"}
+        parts = {0: b"AAAA", 1: b"BB"}
         await _seed_chunks(s3_storage, upload_id, save_path, parts)
         _, file_hash = await s3_storage.merge_chunks(
             upload_id, 2, 4, save_path, _records(parts)
         )
-        assert file_hash == hashlib.sha256(b"AAAABBBB").hexdigest()
+        assert file_hash == hashlib.sha256(b"AAAABB").hexdigest()
 
         async with s3_storage._client() as s3:
             resp = await s3.get_object(Bucket="drill-bucket", Key=save_path)
             merged = await resp["Body"].read()
-        assert merged == b"AAAABBBB"
+        assert merged == b"AAAABB"
 
         await s3_storage.clean_chunks(upload_id, save_path)
         assert (

@@ -14,6 +14,11 @@ import time
 from core.settings import settings
 
 
+def chunk_byte_count(file_size: int, chunk_size: int, index: int) -> int:
+    """Bytes in a valid part, with a shorter final part when needed."""
+    return min(chunk_size, file_size - index * chunk_size)
+
+
 async def get_random_num():
     """
     获取随机数

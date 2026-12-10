@@ -224,9 +224,8 @@ class FileUploadService:
         if len(completed_chunks) != chunk_info.total_chunks:
             raise HTTPException(400, "分片不完整")
 
-        # 用分片数 * chunk_size 校验最大可能大小
-        max_total_size = len(completed_chunks) * chunk_info.chunk_size
-        if max_total_size > settings.upload_size:
+        # 合并时存储层也会校验每片的字节数，包括升级前已上传的分片。
+        if chunk_info.file_size > settings.upload_size:
             save_path = chunk_info.save_path
             cleanup_succeeded = True
             if save_path:
