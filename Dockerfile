@@ -63,8 +63,7 @@ COPY --from=frontend-builder /build/fronted-2023/dist ./themes/2023
 RUN apt-get update \
  && apt-get upgrade -y --no-install-recommends \
  && rm -rf /var/lib/apt/lists/* \
- && pip install --no-cache-dir --require-hashes -r requirements.lock.txt \
- && pip cache purge || true
+ && pip install --no-cache-dir --require-hashes -r requirements.lock.txt
 
 # 环境变量配置
 ENV HOST="0.0.0.0" \
