@@ -13,10 +13,11 @@ import pytest_asyncio
 from fastapi import HTTPException
 from tortoise import Tortoise
 
-from apps.base.models import FileCodes, PresignUploadSession
+from apps.base.models import FileCodes, PresignUploadAttempt, PresignUploadSession
 from apps.base.presign_lock import presign_session_lock
+from apps.base.quota import get_storage_usage, reserve_storage
 from apps.base.services import FileUploadService
-from core.settings import data_root
+from core.settings import data_root, settings
 from core.storage.s3 import S3FileStorage
 from core.utils import get_now
 from tests.helpers import MEMORY_DB_CONFIG, close_db
@@ -41,12 +42,15 @@ async def freeze():
 async def main():
     db_path, endpoint, upload_id, phase = sys.argv[1:]
     settings.user_config = {**S3_SETTINGS, "s3_endpoint_url": endpoint}
+    if phase == "after_copy_quota":
+        settings.user_config = {**settings.user_config, "storage_limit": 14}
+        phase = "after_copy"
     config = copy.deepcopy(MEMORY_DB_CONFIG)
     config["connections"]["default"]["credentials"]["file_path"] = db_path
     await Tortoise.init(config=config)
     original_copy = S3FileStorage.promote_presigned_upload
     original_create = FileUploadService.create_file_record
-    original_release = services.release_storage
+    original_rollback = services.rollback_saved_file
     async def copy_with_pause(self, *args, **kwargs):
         if phase == "before_copy":
             await freeze()
@@ -59,13 +63,13 @@ async def main():
         if phase == "before_commit":
             await freeze()
         return result
-    async def release_with_pause(*args, **kwargs):
+    async def rollback_with_pause(*args, **kwargs):
         if phase == "after_commit":
             await freeze()
-        return await original_release(*args, **kwargs)
+        return await original_rollback(*args, **kwargs)
     S3FileStorage.promote_presigned_upload = copy_with_pause
     FileUploadService.create_file_record = staticmethod(create_with_pause)
-    services.release_storage = release_with_pause
+    services.rollback_saved_file = rollback_with_pause
     session = await PresignUploadSession.get(upload_id=upload_id)
     await FileUploadService.confirm_direct_upload(session)
 
@@ -96,12 +100,16 @@ async def _assert_killed_worker_recovers(file_db, s3_storage, monkeypatch, phase
     from apps.base import tasks
 
     upload_id = uuid.uuid4().hex
+    if phase == "after_copy_quota":
+        settings.user_config = {**settings.user_config, "storage_limit": 14}
+    namespace = FileUploadService.presign_namespace()
+    staged_key = FileUploadService.presign_staging_path(upload_id, namespace)
     session = await PresignUploadSession.create(
         upload_id=upload_id, file_name="payload.bin", file_size=7,
         save_path=f"share/data/{upload_id}/payload.bin", mode="direct",
         expires_at=await get_now() + timedelta(minutes=15),
+        presign_namespace=namespace, staging_key=staged_key,
     )
-    staged_key = FileUploadService.presign_staging_path(upload_id)
     async with s3_storage._client() as s3:
         await s3.put_object(Bucket=s3_storage.bucket_name, Key=staged_key, Body=b"payload")
     proc = await asyncio.create_subprocess_exec(
@@ -130,6 +138,11 @@ async def _assert_killed_worker_recovers(file_db, s3_storage, monkeypatch, phase
     old_owner = crashed.confirm_owner
     assert crashed.mode == ("complete" if phase == "after_commit" else "confirming")
     assert await FileCodes.all().count() == (1 if phase == "after_commit" else 0)
+    if phase == "after_copy_quota":
+        assert (await get_storage_usage())["reserved"] == 7
+        with pytest.raises(HTTPException) as blocked:
+            await reserve_storage("other-upload", 8, 900)
+        assert blocked.value.status_code == 507
     code = await FileUploadService.confirm_direct_upload(crashed)
     assert lock_path.stat().st_ino == lock_inode
     assert await FileUploadService.confirm_direct_upload(crashed) == code
@@ -140,13 +153,15 @@ async def _assert_killed_worker_recovers(file_db, s3_storage, monkeypatch, phase
     if old_owner:
         old_key = FileUploadService.presign_attempt_path(upload_id, old_owner, "payload.bin")
         assert old_key != final_key
-        # Simulate a request from the killed process finishing after recovery.
-        async with s3_storage._client() as s3:
-            await s3.put_object(Bucket=s3_storage.bucket_name, Key=old_key, Body=b"oldcopy")
+        if phase != "before_commit":
+            # Simulate an ambiguous request finishing after recovery.
+            async with s3_storage._client() as s3:
+                await s3.put_object(Bucket=s3_storage.bucket_name, Key=old_key, Body=b"oldcopy")
+        await PresignUploadAttempt.filter(owner=old_owner).update(created_at=await get_now() - timedelta(days=2))
         original_list = S3FileStorage.list_stale_presign_attempts_page
 
-        async def include_recent(self, before, continuation=None):
-            return await original_list(self, datetime.now(timezone.utc) + timedelta(minutes=1), continuation)
+        async def include_recent(self, before, continuation=None, *, namespace):
+            return await original_list(self, datetime.now(timezone.utc) + timedelta(minutes=1), continuation, namespace=namespace)
 
         async def no_refresh():
             pass
@@ -154,8 +169,17 @@ async def _assert_killed_worker_recovers(file_db, s3_storage, monkeypatch, phase
         monkeypatch.setattr(tasks, "refresh_settings", no_refresh)
         monkeypatch.setattr(S3FileStorage, "list_stale_presign_attempts_page", include_recent)
         await tasks.clean_expired_presign_sessions_once()
-        assert not await s3_storage.file_exists(old_key)
+        if phase == "before_commit":
+            # The successful response was recorded before the database transaction.
+            assert not await s3_storage.file_exists(old_key)
+            assert not await PresignUploadAttempt.filter(owner=old_owner).exists()
+        else:
+            # An ambiguous copy may arrive later: keep its row and quota.
+            assert await s3_storage.file_exists(old_key)
+            assert await PresignUploadAttempt.filter(owner=old_owner, copy_completed=False).exists()
         assert lock_path.stat().st_ino == lock_inode
+        if phase == "after_copy_quota":
+            assert (await get_storage_usage())["reserved"] == 7
 
     async with s3_storage._client() as s3:
         obj = await s3.get_object(Bucket=s3_storage.bucket_name, Key=final_key)
@@ -165,7 +189,9 @@ async def _assert_killed_worker_recovers(file_db, s3_storage, monkeypatch, phase
 
 
 if os.environ.get("FCB_CRASH_TEST_INNER") == "1":
-    @pytest.mark.parametrize("phase", ["before_copy", "after_copy", "before_commit", "after_commit"])
+    @pytest.mark.parametrize(
+        "phase", ["before_copy", "after_copy", "before_commit", "after_commit", "after_copy_quota"]
+    )
     async def test_killed_worker_recovery(file_db, s3_storage, monkeypatch, phase):
         await _assert_killed_worker_recovers(file_db, s3_storage, monkeypatch, phase)
 else:

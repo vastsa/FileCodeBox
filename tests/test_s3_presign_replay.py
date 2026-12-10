@@ -3,6 +3,7 @@ import httpx
 import pytest
 from datetime import datetime, timedelta, timezone
 from apps.base.models import PresignUploadSession, FileCodes
+from apps.base.services import FileUploadService
 from core.settings import settings
 from tests.test_s3_storage_moto import s3_storage as s3_storage
 from core.utils import get_now
@@ -25,7 +26,7 @@ async def test_presigned_put_replay_after_confirmation(initialized_client, s3_st
     assert detail["mode"] == "direct"
     upload_id = detail["upload_id"]
     session = await PresignUploadSession.get(upload_id=upload_id)
-    staged_key = f"presign/staging/{upload_id}"
+    staged_key = FileUploadService.presign_staging_path(upload_id)
     assert staged_key != session.save_path
     async with httpx.AsyncClient() as http:
         first = await http.put(detail["upload_url"], content=original)
@@ -70,7 +71,7 @@ async def test_recreated_staging_is_cleaned_after_url_expiry(initialized_client,
 
     monkeypatch.setattr(tasks, "refresh_settings", no_refresh)
     await tasks.clean_expired_presign_sessions_once()
-    assert not await s3_storage.file_exists(f"presign/staging/{upload_id}")
+    assert not await s3_storage.file_exists(FileUploadService.presign_staging_path(upload_id))
     assert await s3_storage.file_exists(final_key)
     assert not await PresignUploadSession.filter(id=row.id).exists()
 
@@ -93,7 +94,7 @@ async def test_cancel_deletes_staging_not_final(initialized_client, s3_storage):
     assert not await s3_storage.file_exists(session.save_path)
     cancelled = await client.delete(f"/presign/upload/{upload_id}")
     assert cancelled.status_code == 200, cancelled.text
-    assert not await s3_storage.file_exists(f"presign/staging/{upload_id}")
+    assert not await s3_storage.file_exists(FileUploadService.presign_staging_path(upload_id))
     assert not await s3_storage.file_exists(session.save_path)
 
 
@@ -141,20 +142,21 @@ async def test_sweep_removes_old_orphans_but_keeps_active_and_other_keys(initial
               "expire_value": 1, "expire_style": "day"},
     )
     active_id = init.json()["detail"]["upload_id"]
-    orphan_key = "presign/staging/" + "a" * 32
-    active_key = f"presign/staging/{active_id}"
-    other_key = "presign/staging/other-application-object"
+    namespace = FileUploadService.presign_namespace()
+    orphan_key = FileUploadService.presign_staging_path("a" * 32)
+    active_key = FileUploadService.presign_staging_path(active_id)
+    other_key = f"{namespace}/staging/other-application-object"
     async with s3_storage._client() as s3:
         for key in (orphan_key, active_key, other_key):
             await s3.put_object(Bucket=s3_storage.bucket_name, Key=key, Body=b"payload")
 
     original = S3FileStorage.list_stale_presign_uploads_page
-    recent, _ = await original(s3_storage, datetime.now(timezone.utc) - timedelta(days=1))
+    recent, _ = await original(s3_storage, datetime.now(timezone.utc) - timedelta(days=1), namespace=namespace)
     assert orphan_key not in recent
     pages = []
-    async def include_recent(self, before, continuation=None):
+    async def include_recent(self, before, continuation=None, *, namespace):
         if not pages:
-            keys, _ = await original(self, datetime.now(timezone.utc) + timedelta(minutes=1))
+            keys, _ = await original(self, datetime.now(timezone.utc) + timedelta(minutes=1), namespace=namespace)
             pages.extend(keys)
         if continuation:
             return pages[1:], None

@@ -127,7 +127,7 @@ async def test_expired_abandoned_confirmation_is_cleaned(initialized_client, s3_
     monkeypatch.setattr(tasks, "refresh_settings", no_refresh)
     await tasks.clean_expired_presign_sessions_once()
     assert not await PresignUploadSession.filter(upload_id=upload_id).exists()
-    assert not await s3_storage.file_exists(f"presign/staging/{upload_id}")
+    assert not await s3_storage.file_exists(FileUploadService.presign_staging_path(upload_id))
 
 
 async def test_cancel_abandoned_confirmation_clears_owner(initialized_client, s3_storage):
@@ -139,7 +139,7 @@ async def test_cancel_abandoned_confirmation_clears_owner(initialized_client, s3
     assert cancelled.status_code == 200
     row = await PresignUploadSession.get(upload_id=upload_id)
     assert row.mode == "cancelled" and row.confirm_owner is None
-    assert not await s3_storage.file_exists(f"presign/staging/{upload_id}")
+    assert not await s3_storage.file_exists(FileUploadService.presign_staging_path(upload_id))
     assert (await initialized_client.post(f"/presign/upload/confirm/{upload_id}")).status_code == 404
     assert await FileCodes.all().count() == 0
 
@@ -169,7 +169,7 @@ async def test_expiration_sweep_does_not_interrupt_active_confirmation(initializ
         )
         await tasks.clean_expired_presign_sessions_once()
         assert (await PresignUploadSession.get(upload_id=upload_id)).mode == "confirming"
-        assert await s3_storage.file_exists(f"presign/staging/{upload_id}")
+        assert await s3_storage.file_exists(FileUploadService.presign_staging_path(upload_id))
     finally:
         release.set()
     assert (await confirm).status_code == 200

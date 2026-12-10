@@ -38,6 +38,7 @@ from apps.base.utils import (
     ip_limit,
     get_chunk_file_path_name,
     validate_expire_style,
+    validate_expire_parameters,
 )
 from apps.base.local_share import is_local_ref
 from core.response import APIResponse
@@ -587,6 +588,7 @@ async def presign_upload_init(
             f"文件大小超过限制，最大为 {settings.upload_size / (1024 * 1024):.2f} MB",
         )
     validate_expire_style(data.expire_style)
+    await validate_expire_parameters(data.expire_value, data.expire_style)
 
     upload_id = uuid.uuid4().hex
     reservation_token = f"presign:{upload_id}"
@@ -598,8 +600,10 @@ async def presign_upload_init(
             data.file_name, upload_id
         )
         storage: FileStorageInterface = storages[settings.file_storage]()
+        namespace = FileUploadService.presign_namespace()
+        staging_key = FileUploadService.presign_staging_path(upload_id, namespace)
         presigned_url = await storage.generate_presigned_upload_url(
-            FileUploadService.presign_staging_path(upload_id),
+            staging_key,
             PRESIGN_SESSION_EXPIRES,
             content_length=data.file_size,
         )
@@ -612,6 +616,8 @@ async def presign_upload_init(
             file_size=data.file_size,
             save_path=save_path,
             mode=mode,
+            presign_namespace=namespace if mode == "direct" else None,
+            staging_key=staging_key if mode == "direct" else None,
             expire_value=data.expire_value,
             expire_style=data.expire_style,
             expires_at=await get_now() + timedelta(seconds=PRESIGN_SESSION_EXPIRES),
@@ -702,7 +708,7 @@ async def presign_upload_cancel(upload_id: str):
                 raise HTTPException(409, "上传确认状态已改变")
             storage: FileStorageInterface = storages[settings.file_storage]()
             try:
-                staged_key = FileUploadService.presign_staging_path(upload_id)
+                staged_key = FileUploadService.session_staging_path(session)
                 await storage.delete_file(StoredFile(
                     file_path=os.path.dirname(staged_key),
                     uuid_file_name=os.path.basename(staged_key),

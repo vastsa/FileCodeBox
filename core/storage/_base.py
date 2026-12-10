@@ -176,13 +176,13 @@ class FileStorageInterface:
         raise NotImplementedError
 
     async def list_stale_presign_uploads_page(
-        self, before: datetime, continuation: str | None = None
+        self, before: datetime, continuation: str | None = None, *, namespace: str
     ) -> tuple[list[str], str | None]:
         """Return a page of stale staging keys, when the backend supports listing."""
         return [], None
 
     async def list_stale_presign_attempts_page(
-        self, before: datetime, continuation: str | None = None
+        self, before: datetime, continuation: str | None = None, *, namespace: str
     ) -> tuple[list[str], str | None]:
         return [], None
 

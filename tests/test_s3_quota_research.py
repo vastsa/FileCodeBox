@@ -5,6 +5,7 @@ import pytest
 from apps.base.models import FileCodes, PresignUploadSession
 from core.settings import settings
 from core.storage.s3 import S3FileStorage
+from apps.base.services import FileUploadService
 from tests.test_s3_storage_moto import s3_storage as s3_storage
 
 
@@ -25,7 +26,7 @@ async def test_direct_upload_rejects_mismatched_size(initialized_client, s3_stor
     if uploaded.status_code in (200, 201, 204):
         # Some S3-compatible test backends do not enforce signed Content-Length.
         async with s3_storage._client() as s3:
-            head = await s3.head_object(Bucket=s3_storage.bucket_name, Key=f"presign/staging/{detail['upload_id']}")
+            head = await s3.head_object(Bucket=s3_storage.bucket_name, Key=FileUploadService.presign_staging_path(detail["upload_id"]))
         assert head["ContentLength"] == 4096
         confirmed = await client.post(f"/presign/upload/confirm/{detail['upload_id']}")
         assert confirmed.status_code == 400, confirmed.text

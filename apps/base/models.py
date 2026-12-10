@@ -84,6 +84,8 @@ class PresignUploadSession(models.Model):
     mode = fields.CharField(max_length=10)  # "direct" 或 "proxy"
     confirm_owner = fields.CharField(max_length=32, null=True)
     result_file_id = fields.IntField(null=True)
+    presign_namespace = fields.CharField(max_length=512, null=True)
+    staging_key = fields.CharField(max_length=1024, null=True)
     expire_value = fields.IntField(default=1)
     expire_style = fields.CharField(max_length=20, default="day")
     created_at = fields.DatetimeField(auto_now_add=True)
@@ -101,6 +103,18 @@ class StorageReservation(models.Model):
     token = fields.CharField(max_length=64, unique=True, index=True)
     size = fields.BigIntField()
     expires_at = fields.DatetimeField(index=True)
+
+
+class PresignUploadAttempt(models.Model):
+    """A potentially in-flight S3 copy, retained until confirmed or cleaned."""
+
+    id = fields.IntField(pk=True)
+    upload_id = fields.CharField(max_length=36, index=True)
+    owner = fields.CharField(max_length=32, unique=True)
+    object_key = fields.CharField(max_length=1024)
+    size = fields.BigIntField()
+    copy_completed = fields.BooleanField(default=False)
+    created_at = fields.DatetimeField(auto_now_add=True, index=True)
 
 
 file_codes_pydantic = pydantic_model_creator(FileCodes, name="FileCodes")

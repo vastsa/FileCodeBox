@@ -10,6 +10,7 @@ from tortoise.expressions import Q
 
 from apps.base.models import (
     FileCodes,
+    PresignUploadAttempt,
     PresignUploadSession,
     StorageReservation,
     UploadChunk,
@@ -23,6 +24,7 @@ from apps.base.services import FileUploadService, stored_file_of
 from apps.base.local_share import is_local_ref
 from apps.base.presign_lock import presign_session_lock
 from core.utils import get_now
+from tortoise.transactions import in_transaction
 
 async def delete_expire_files():
     while True:
@@ -145,7 +147,7 @@ async def clean_expired_presign_sessions_once():
             if session.mode not in {"cleaning", "complete"}:
                 continue
             try:
-                staged_key = FileUploadService.presign_staging_path(session.upload_id)
+                staged_key = FileUploadService.session_staging_path(session)
                 await storage.delete_file(StoredFile(
                     file_path=os.path.dirname(staged_key),
                     uuid_file_name=os.path.basename(staged_key),
@@ -168,21 +170,60 @@ async def clean_expired_presign_sessions_once():
                 id=session.id, mode=session.mode, confirm_owner=session.confirm_owner
             ).delete()
 
+    # Only a copy whose successful response was recorded can be reclaimed.
+    # An ambiguous request may still complete, even long after a worker dies.
+    # Only this database's exact recorded key can be deleted here; legacy
+    # untracked common-prefix objects are deliberately never swept globally.
+    cutoff = now - datetime.timedelta(days=1)
+    old_attempts = await PresignUploadAttempt.filter(created_at__lt=cutoff, copy_completed=True).all()
+    for snapshot in old_attempts:
+        with presign_session_lock(snapshot.upload_id) as acquired:
+            if not acquired:
+                continue
+            attempt = await PresignUploadAttempt.filter(id=snapshot.id).first()
+            if not attempt or attempt.created_at >= cutoff or not attempt.copy_completed:
+                continue
+            session = await PresignUploadSession.filter(upload_id=attempt.upload_id).first()
+            if session and session.mode == "confirming" and session.confirm_owner == attempt.owner:
+                continue
+            try:
+                published = await FileCodes.filter(
+                    file_path=os.path.dirname(attempt.object_key),
+                    uuid_file_name=os.path.basename(attempt.object_key),
+                ).exists()
+                if not published:
+                    await storage.delete_file(StoredFile(
+                        file_path=os.path.dirname(attempt.object_key),
+                        uuid_file_name=os.path.basename(attempt.object_key),
+                    ))
+                async with in_transaction() as connection:
+                    await StorageReservation.filter(token=f"attempt:{attempt.owner}").using_db(connection).delete()
+                    await PresignUploadAttempt.filter(id=attempt.id, owner=attempt.owner).using_db(connection).delete()
+            except Exception as e:
+                logger.error(f"清理直传尝试失败 upload_id={attempt.upload_id}: {e}")
+
     # S3 can complete an in-flight PUT/copy after a worker dies. Periodic
     # scanning is necessary even after its session row has been removed.
     before = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)
+    namespace = FileUploadService.presign_namespace()
     for attempts in (False, True):
         try:
             continuation = None
             while True:
                 if attempts:
-                    keys, continuation = await storage.list_stale_presign_attempts_page(before, continuation)
+                    keys, continuation = await storage.list_stale_presign_attempts_page(
+                        before, continuation, namespace=namespace
+                    )
+                    prefix = f"{namespace}/promoted/"
                 else:
-                    keys, continuation = await storage.list_stale_presign_uploads_page(before, continuation)
+                    keys, continuation = await storage.list_stale_presign_uploads_page(
+                        before, continuation, namespace=namespace
+                    )
+                    prefix = f"{namespace}/staging/"
                 for key in keys:
                     try:
-                        parts = key.split("/")
-                        upload_id = parts[2]
+                        parts = key.removeprefix(prefix).split("/")
+                        upload_id = parts[0]
                         with presign_session_lock(upload_id) as acquired:
                             if not acquired:
                                 continue
@@ -190,7 +231,9 @@ async def clean_expired_presign_sessions_once():
                             if not attempts and session is not None:
                                 continue
                             if attempts:
-                                if session and session.mode == "confirming" and session.confirm_owner == parts[3]:
+                                if session and session.mode == "confirming" and session.confirm_owner == parts[1]:
+                                    continue
+                                if await PresignUploadAttempt.filter(owner=parts[1], object_key=key).exists():
                                     continue
                                 if await FileCodes.filter(
                                     file_path=os.path.dirname(key), uuid_file_name=os.path.basename(key)

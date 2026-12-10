@@ -60,13 +60,14 @@ class S3FileStorage(FileStorageInterface):
             config["s3"] = s3_config
         return Config(**config)
 
-    def _client(self):
+    def _client(self, *, copy_once: bool = False):
         return self.session.client(
             "s3",
             endpoint_url=self.endpoint_url,
             aws_session_token=self.aws_session_token,
             region_name=self.region_name,
-            config=self._client_config(),
+            config=self._client_config().merge(Config(retries={"total_max_attempts": 1}))
+            if copy_once else self._client_config(),
         )
 
     async def save_file(
@@ -328,31 +329,33 @@ class S3FileStorage(FileStorageInterface):
             return int(response["ContentLength"])
 
     async def list_stale_presign_uploads_page(
-        self, before: datetime, continuation: str | None = None
+        self, before: datetime, continuation: str | None = None, *, namespace: str
     ) -> tuple[list[str], str | None]:
-        params = {"Bucket": self.bucket_name, "Prefix": "presign/staging/"}
+        prefix = f"{namespace}/staging/"
+        params = {"Bucket": self.bucket_name, "Prefix": prefix}
         if continuation:
             params["ContinuationToken"] = continuation
         async with self._client() as s3:
             response = await s3.list_objects_v2(**params)
         keys = [
             obj["Key"] for obj in response.get("Contents", [])
-            if re.fullmatch(r"presign/staging/[0-9a-f]{32}", obj["Key"])
+            if re.fullmatch(re.escape(prefix) + r"[0-9a-f]{32}", obj["Key"])
             and obj["LastModified"] < before
         ]
         return keys, response.get("NextContinuationToken")
 
     async def list_stale_presign_attempts_page(
-        self, before: datetime, continuation: str | None = None
+        self, before: datetime, continuation: str | None = None, *, namespace: str
     ) -> tuple[list[str], str | None]:
-        params = {"Bucket": self.bucket_name, "Prefix": "presign/promoted/"}
+        prefix = f"{namespace}/promoted/"
+        params = {"Bucket": self.bucket_name, "Prefix": prefix}
         if continuation:
             params["ContinuationToken"] = continuation
         async with self._client() as s3:
             response = await s3.list_objects_v2(**params)
         keys = [
             obj["Key"] for obj in response.get("Contents", [])
-            if re.fullmatch(r"presign/promoted/[0-9a-f]{32}/[0-9a-f]{32}/[^/]+", obj["Key"])
+            if re.fullmatch(re.escape(prefix) + r"[0-9a-f]{32}/[0-9a-f]{32}/[^/]+", obj["Key"])
             and obj["LastModified"] < before
         ]
         return keys, response.get("NextContinuationToken")
@@ -365,7 +368,7 @@ class S3FileStorage(FileStorageInterface):
         CopySourceIfMatch closes the HEAD-to-copy source-change race on S3.
         The signed PUT URL has permission for staged_key only.
         """
-        async with self._client() as s3:
+        async with self._client(copy_once=True) as s3:
             source = await s3.head_object(Bucket=self.bucket_name, Key=staged_key)
             if int(source["ContentLength"]) != expected_size:
                 raise ValueError("staged object size changed before copy")

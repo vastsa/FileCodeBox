@@ -82,10 +82,12 @@ async def get_storage_usage() -> dict[str, int | None]:
     }
 
 
-async def reserve_storage(token: str, size: int, ttl_seconds: int) -> None:
+async def reserve_storage(
+    token: str, size: int, ttl_seconds: int, *, persist_without_limit: bool = False
+) -> None:
     requested_size = max(0, int(size))
     limit = get_storage_limit()
-    if not limit or requested_size == 0:
+    if requested_size == 0 or (not limit and not persist_without_limit):
         return
 
     now = await get_now()
@@ -97,6 +99,10 @@ async def reserve_storage(token: str, size: int, ttl_seconds: int) -> None:
         if existing.size == requested_size:
             return
         raise HTTPException(status_code=409, detail="上传容量预留信息不一致")
+
+    if not limit:
+        await StorageReservation.create(token=token, size=requested_size, expires_at=expires_at)
+        return
 
     try:
         ph = _sql_placeholders(6)

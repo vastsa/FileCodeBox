@@ -53,12 +53,11 @@ async def get_chunk_file_path_name(
     return await build_file_path(file_name, upload_id)
 
 
-async def get_expire_info(
+async def validate_expire_parameters(
     expire_value: int, expire_style: str
-) -> Tuple[Optional[datetime.datetime], int, int, str]:
+) -> Tuple[Optional[datetime.datetime], int, int]:
     expired_count, used_count = -1, 0
     now = await get_now()
-    code = None
 
     max_timedelta = (
         datetime.timedelta(seconds=settings.max_save_seconds)
@@ -93,10 +92,14 @@ async def get_expire_info(
     else:
         expired_at = now + datetime.timedelta(days=1)
 
-    if not code:
-        code = await get_random_code()
+    return expired_at, expired_count, used_count
 
-    return expired_at, expired_count, used_count, code
+
+async def get_expire_info(
+    expire_value: int, expire_style: str
+) -> Tuple[Optional[datetime.datetime], int, int, str]:
+    expired_at, expired_count, used_count = await validate_expire_parameters(expire_value, expire_style)
+    return expired_at, expired_count, used_count, await get_random_code()
 
 
 def get_code_generate_type() -> str:
