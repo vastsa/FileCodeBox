@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.9.3](https://github.com/vastsa/FileCodeBox/compare/v2.9.2...v2.9.3) (2026-12-10)
+
+
+### Bug Fixes
+
+* **docker:** fail image builds when dependency setup fails ([#572](https://github.com/vastsa/FileCodeBox/issues/572)) ([eb6f31b](https://github.com/vastsa/FileCodeBox/commit/eb6f31b72deee20a11b56294839530cbea518a65))
+
 ## [2.9.2](https://github.com/vastsa/FileCodeBox/compare/v2.9.1...v2.9.2) (2026-12-10)
 
 
