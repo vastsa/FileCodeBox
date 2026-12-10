@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.9.2](https://github.com/vastsa/FileCodeBox/compare/v2.9.1...v2.9.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* **docker:** build frontend themes with Node 24 LTS ([#570](https://github.com/vastsa/FileCodeBox/issues/570)) ([9eef5d4](https://github.com/vastsa/FileCodeBox/commit/9eef5d4307fab03467ccc8513eb0a0cdcbc17d48))
+
 ## [2.9.1](https://github.com/vastsa/FileCodeBox/compare/v2.9.0...v2.9.1) (2026-12-10)
 
 
