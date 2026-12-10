@@ -1,14 +1,14 @@
 # 第一阶段：构建前端主题
 # 前端产物与 CPU 架构无关，使用原生构建平台避免在 QEMU 中运行 Node/pnpm。
-FROM --platform=$BUILDPLATFORM node:20-alpine AS frontend-builder
+FROM --platform=$BUILDPLATFORM node:24-alpine AS frontend-builder
 
 ARG FRONTEND_2024_REF=main
 ARG FRONTEND_2023_REF=main
 
 RUN apk add --no-cache git python3 make g++
 
-RUN corepack enable && \
-    corepack prepare pnpm@9.15.9 --activate
+# 固定 pnpm 版本，不依赖 Node 镜像附带的 Corepack。
+RUN npm install --global pnpm@9.15.9
 
 WORKDIR /build
 
