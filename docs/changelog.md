@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.9.4](https://github.com/vastsa/FileCodeBox/compare/v2.9.3...v2.9.4) (2026-12-11)
+
+
+### Bug Fixes
+
+* honor the exact file size limit for chunked uploads ([#577](https://github.com/vastsa/FileCodeBox/issues/577)) ([95f99fa](https://github.com/vastsa/FileCodeBox/commit/95f99fa6b9aca66ee928388424ab62d9d1ce3aeb))
+
 ## [2.9.3](https://github.com/vastsa/FileCodeBox/compare/v2.9.2...v2.9.3) (2026-12-10)
 
 
