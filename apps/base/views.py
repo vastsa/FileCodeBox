@@ -43,6 +43,7 @@ from core.response import APIResponse
 from core.settings import settings
 from core.storage import storages, FileStorageInterface
 from core.utils import (
+    chunk_byte_count,
     get_file_url as get_proxy_file_url,
     get_select_token,
     get_now,
@@ -296,14 +297,15 @@ async def parse_complete_upload(request: Request) -> CompleteUploadModel:
 async def init_chunk_upload(data: InitChunkUploadModel = Depends(parse_init_chunk_upload)):
     safe_file_name = await sanitize_filename(unquote(data.file_name or ""))
     validate_file_type(safe_file_name)
-    # 服务端校验：根据 total_chunks * chunk_size 计算理论最大上传量
-    total_chunks = (data.file_size + data.chunk_size - 1) // data.chunk_size
-    max_possible_size = total_chunks * data.chunk_size
-    if max_possible_size > settings.upload_size:
+    if data.file_size < 0 or data.chunk_size <= 0:
+        raise HTTPException(400, "无效的文件大小或分片大小")
+    if data.file_size > settings.upload_size:
         max_size_mb = settings.upload_size / (1024 * 1024)
         raise HTTPException(
             status_code=403, detail=f"文件大小超过限制，最大为 {max_size_mb:.2f} MB"
         )
+
+    total_chunks = (data.file_size + data.chunk_size - 1) // data.chunk_size
 
     # 断点续传：检查是否存在相同文件的未完成上传会话
     existing_session = await UploadChunk.filter(
@@ -390,6 +392,12 @@ async def upload_chunk(
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="上传会话不存在")
     if chunk_info.completed:
         raise HTTPException(409, "上传会话已完成，仅待清理")
+    if chunk_info.file_size > settings.upload_size:
+        max_size_mb = settings.upload_size / (1024 * 1024)
+        raise HTTPException(
+            status_code=403, detail=f"文件大小超过限制，最大为 {max_size_mb:.2f} MB"
+        )
+
     await reserve_storage(
         f"chunk:{upload_id}",
         chunk_info.file_size,
@@ -409,30 +417,16 @@ async def upload_chunk(
             detail={"chunk_hash": existing_chunk.chunk_hash, "skipped": True}
         )
 
-    # 读取分片数据并计算哈希
-    chunk_data = await chunk.read()
-    if chunk_index == 0:
-        validate_header_bytes(chunk_info.file_name, None, chunk_data[:64])
-    chunk_size = len(chunk_data)
-
-    # 校验分片大小不超过声明的 chunk_size
-    if chunk_size > chunk_info.chunk_size:
+    expected_size = chunk_byte_count(chunk_info.file_size, chunk_info.chunk_size, chunk_index)
+    # 校验当前分片的准确长度，最后一片可以短于约定的分片大小。
+    chunk_data = await chunk.read(expected_size + 1)
+    if len(chunk_data) != expected_size:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
-            detail=f"分片大小超过声明值: 最大 {chunk_info.chunk_size}, 实际 {chunk_size}",
+            detail=f"分片大小不符: 期望 {expected_size}",
         )
-
-    # 计算已上传分片数，校验累计大小不超限（用分片数 * chunk_size 估算）
-    uploaded_count = await UploadChunk.filter(
-        upload_id=upload_id, completed=True, chunk_index__gte=0
-    ).count()
-    # 已上传分片的最大可能大小 + 当前分片
-    max_uploaded_size = uploaded_count * chunk_info.chunk_size + chunk_size
-    if max_uploaded_size > settings.upload_size:
-        max_size_mb = settings.upload_size / (1024 * 1024)
-        raise HTTPException(
-            status_code=403, detail=f"累计上传大小超过限制，最大为 {max_size_mb:.2f} MB"
-        )
+    if chunk_index == 0:
+        validate_header_bytes(chunk_info.file_name, None, chunk_data[:64])
 
     chunk_hash = hashlib.sha256(chunk_data).hexdigest()
 

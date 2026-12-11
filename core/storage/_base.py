@@ -12,6 +12,8 @@ from typing import Any
 from dataclasses import dataclass
 from pathlib import Path
 
+from core.utils import chunk_byte_count
+
 
 @dataclass
 
@@ -86,7 +88,7 @@ class FileStorageInterface:
     def _get_chunk_record(chunk_records: dict, index: int):
         """Look up the caller-provided record for chunk `index`.
 
-        Records are plain objects exposing ``chunk_hash``; fetching them from
+        Records expose ``chunk_hash``, ``file_size``, and ``chunk_size``; fetching them from
         the DB is the caller's job (keeps storage ORM-free).
         """
         chunk_record = chunk_records.get(index)
@@ -101,13 +103,16 @@ class FileStorageInterface:
         chunk_data: bytes,
         file_sha256,
     ) -> None:
-        """Verify a chunk against its recorded hash, then stripe it into the
+        """Verify a chunk against its recorded hash and expected size, then update the
         whole-file digest. Raises the shared ValueError wording on mismatch."""
         current_hash = hashlib.sha256(chunk_data).hexdigest()
         if current_hash != chunk_record.chunk_hash:
             raise ValueError(
                 f"分片{index}哈希不匹配: 期望 {chunk_record.chunk_hash}, 实际 {current_hash}"
             )
+        expected_size = chunk_byte_count(chunk_record.file_size, chunk_record.chunk_size, index)
+        if len(chunk_data) != expected_size:
+            raise ValueError(f"分片{index}大小不符: 期望 {expected_size}, 实际 {len(chunk_data)}")
         file_sha256.update(chunk_data)
 
     async def save_file(

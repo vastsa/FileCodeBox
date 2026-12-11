@@ -126,7 +126,11 @@ def _stored(key: str) -> StoredFile:
 
 def _records(chunks: dict[int, bytes]) -> dict:
     return {
-        i: SimpleNamespace(chunk_hash=hashlib.sha256(d).hexdigest())
+        i: SimpleNamespace(
+            chunk_hash=hashlib.sha256(d).hexdigest(),
+            file_size=sum(map(len, chunks.values())),
+            chunk_size=len(chunks[0]),
+        )
         for i, d in chunks.items()
     }
 
@@ -197,13 +201,13 @@ class TestWebDAVChunkMerge:
         storage, _ = dav_storage
         upload_id = "up01"
         save_path = "share/data/2026/01/01/up01/merged.bin"
-        parts = {0: b"AAAA", 1: b"BBBB"}
+        parts = {0: b"AAAA", 1: b"BB"}
         for i, data in parts.items():
             await storage.save_chunk(upload_id, i, data, "ignored", save_path)
         _, file_hash = await storage.merge_chunks(
             upload_id, 2, 4, save_path, _records(parts)
         )
-        assert file_hash == hashlib.sha256(b"AAAABBBB").hexdigest()
+        assert file_hash == hashlib.sha256(b"AAAABB").hexdigest()
         assert await storage.file_exists(save_path) is True
 
         await storage.clean_chunks(upload_id, save_path)
