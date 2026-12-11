@@ -15,6 +15,7 @@ from tortoise.expressions import Case, F, Q, When
 
 from apps.base.auth import share_required_login
 from apps.base.models import FileCodes, UploadChunk, PresignUploadSession
+from apps.base.presign_lock import presign_session_lock
 from apps.base.quota import release_storage, reserve_storage
 from apps.base.services import (
     PRESIGN_SESSION_EXPIRES,
@@ -37,6 +38,7 @@ from apps.base.utils import (
     ip_limit,
     get_chunk_file_path_name,
     validate_expire_style,
+    validate_expire_parameters,
 )
 from apps.base.local_share import is_local_ref
 from core.response import APIResponse
@@ -554,10 +556,16 @@ async def _get_valid_session(
     if not session:
         raise HTTPException(404, "上传会话不存在")
     if await session.is_expired():
-        await session.delete()
-        await release_storage(f"presign:{upload_id}")
+        if session.mode == "proxy":
+            deleted = await PresignUploadSession.filter(id=session.id, mode="proxy").delete()
+            if deleted:
+                await release_storage(f"presign:{upload_id}")
         raise HTTPException(404, "上传会话已过期")
+    if session.mode in {"complete", "cancelled", "rejected", "cleaning"}:
+        raise HTTPException(404, "上传会话不存在")
     if expected_mode and session.mode != expected_mode:
+        if expected_mode == "direct" and session.mode == "confirming":
+            raise HTTPException(409, "上传正在确认中，请稍后重试")
         raise HTTPException(400, f"此会话不支持{expected_mode}模式")
     return session
 
@@ -574,6 +582,7 @@ async def presign_upload_init(
             f"文件大小超过限制，最大为 {settings.upload_size / (1024 * 1024):.2f} MB",
         )
     validate_expire_style(data.expire_style)
+    await validate_expire_parameters(data.expire_value, data.expire_style)
 
     upload_id = uuid.uuid4().hex
     reservation_token = f"presign:{upload_id}"
@@ -585,8 +594,12 @@ async def presign_upload_init(
             data.file_name, upload_id
         )
         storage: FileStorageInterface = storages[settings.file_storage]()
+        namespace = FileUploadService.presign_namespace()
+        staging_key = FileUploadService.presign_staging_path(upload_id, namespace)
         presigned_url = await storage.generate_presigned_upload_url(
-            save_path, PRESIGN_SESSION_EXPIRES
+            staging_key,
+            PRESIGN_SESSION_EXPIRES,
+            content_length=data.file_size,
         )
         mode = "direct" if presigned_url else "proxy"
         proxy_urls = build_proxy_upload_urls(upload_id)
@@ -597,6 +610,8 @@ async def presign_upload_init(
             file_size=data.file_size,
             save_path=save_path,
             mode=mode,
+            presign_namespace=namespace if mode == "direct" else None,
+            staging_key=staging_key if mode == "direct" else None,
             expire_value=data.expire_value,
             expire_style=data.expire_style,
             expires_at=await get_now() + timedelta(seconds=PRESIGN_SESSION_EXPIRES),
@@ -638,7 +653,11 @@ async def presign_upload_proxy(
 )
 async def presign_upload_confirm(upload_id: str, ip: str = Depends(ip_limit["upload"])):
     """直传确认，客户端完成S3直传后调用获取分享码"""
-    session = await _get_valid_session(upload_id, expected_mode="direct")
+    session = await PresignUploadSession.filter(upload_id=upload_id).first()
+    if not session:
+        raise HTTPException(404, "上传会话不存在")
+    if session.mode == "proxy":
+        raise HTTPException(400, "此会话不支持direct模式")
     code = await FileUploadService.confirm_direct_upload(session)
     ip_limit["upload"].add_ip(ip)
     return APIResponse(detail={"code": code, "name": session.file_name})
@@ -669,22 +688,32 @@ async def presign_upload_status(upload_id: str):
 @presign_api.delete("/upload/{upload_id}", dependencies=[Depends(share_required_login)])
 async def presign_upload_cancel(upload_id: str):
     """取消上传会话"""
-    session = await PresignUploadSession.filter(upload_id=upload_id).first()
-    if not session:
-        raise HTTPException(404, "上传会话不存在")
+    with presign_session_lock(upload_id) as acquired:
+        if not acquired:
+            raise HTTPException(409, "上传确认正在处理，暂时不能取消")
+        session = await PresignUploadSession.filter(upload_id=upload_id).first()
+        if not session:
+            raise HTTPException(404, "上传会话不存在")
+        if session.mode in {"direct", "confirming"}:
+            claimed = await PresignUploadSession.filter(
+                id=session.id, mode=session.mode, confirm_owner=session.confirm_owner
+            ).update(mode="cancelled", confirm_owner=None)
+            if not claimed:
+                raise HTTPException(409, "上传确认状态已改变")
+            storage: FileStorageInterface = storages[settings.file_storage]()
+            try:
+                staged_key = FileUploadService.session_staging_path(session)
+                await storage.delete_file(StoredFile(
+                    file_path=os.path.dirname(staged_key),
+                    uuid_file_name=os.path.basename(staged_key),
+                ))
+            except Exception:
+                logger.warning("取消预签名会话：清理临时文件失败 upload_id=%s", upload_id, exc_info=True)
+            await release_storage(f"presign:{upload_id}")
+            return APIResponse(detail={"message": "上传会话已取消"})
 
-    if session.mode == "direct":
-        storage: FileStorageInterface = storages[settings.file_storage]()
-        try:
-            if await storage.file_exists(session.save_path):
-                temp_file_code = StoredFile(
-                    file_path=os.path.dirname(session.save_path),
-                    uuid_file_name=os.path.basename(session.save_path),
-                )
-                await storage.delete_file(temp_file_code)
-        except Exception:
-            logger.warning("取消预签名会话：清理临时文件失败 upload_id=%s", upload_id, exc_info=True)
-
-    await session.delete()
-    await release_storage(f"presign:{upload_id}")
-    return APIResponse(detail={"message": "上传会话已取消"})
+        if session.mode != "proxy":
+            raise HTTPException(404, "上传会话不存在")
+        await session.delete()
+        await release_storage(f"presign:{upload_id}")
+        return APIResponse(detail={"message": "上传会话已取消"})

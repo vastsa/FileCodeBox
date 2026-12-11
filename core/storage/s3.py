@@ -1,5 +1,7 @@
 from botocore.exceptions import ClientError
 import hashlib
+import re
+from datetime import datetime
 from core.logger import logger
 from typing import BinaryIO, Optional
 
@@ -58,13 +60,14 @@ class S3FileStorage(FileStorageInterface):
             config["s3"] = s3_config
         return Config(**config)
 
-    def _client(self):
+    def _client(self, *, copy_once: bool = False):
         return self.session.client(
             "s3",
             endpoint_url=self.endpoint_url,
             aws_session_token=self.aws_session_token,
             region_name=self.region_name,
-            config=self._client_config(),
+            config=self._client_config().merge(Config(retries={"total_max_attempts": 1}))
+            if copy_once else self._client_config(),
         )
 
     async def save_file(
@@ -292,7 +295,7 @@ class S3FileStorage(FileStorageInterface):
                     # 失败向调用方传播，保留会话供重试，不能当作清理成功。
                     await s3.delete_object(Bucket=self.bucket_name, Key=obj["Key"])
 
-    async def generate_presigned_upload_url(self, save_path: str, expires_in: int = 900) -> Optional[str]:
+    async def generate_presigned_upload_url(self, save_path: str, expires_in: int = 900, content_length: int | None = None) -> Optional[str]:
         """
         生成S3预签名上传URL
         :param save_path: 文件保存路径
@@ -305,9 +308,84 @@ class S3FileStorage(FileStorageInterface):
                 Params={
                     "Bucket": self.bucket_name,
                     "Key": save_path,
+                    **({"ContentLength": content_length} if content_length is not None else {}),
                 },
                 ExpiresIn=expires_in,
             )
+
+    async def get_file_size(self, save_path: str) -> int:
+        """Read authoritative object size, not the client-declared upload size.
+
+        HEAD errors propagate so confirmation fails closed if the size cannot
+        be verified. In particular, do not fall back to a list/existence test.
+        """
+        async with self._client() as s3:
+            try:
+                response = await s3.head_object(Bucket=self.bucket_name, Key=save_path)
+            except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
+                    raise FileNotFoundError(save_path) from exc
+                raise
+            return int(response["ContentLength"])
+
+    async def list_stale_presign_uploads_page(
+        self, before: datetime, continuation: str | None = None, *, namespace: str
+    ) -> tuple[list[str], str | None]:
+        prefix = f"{namespace}/staging/"
+        params = {"Bucket": self.bucket_name, "Prefix": prefix}
+        if continuation:
+            params["ContinuationToken"] = continuation
+        async with self._client() as s3:
+            response = await s3.list_objects_v2(**params)
+        keys = [
+            obj["Key"] for obj in response.get("Contents", [])
+            if re.fullmatch(re.escape(prefix) + r"[0-9a-f]{32}", obj["Key"])
+            and obj["LastModified"] < before
+        ]
+        return keys, response.get("NextContinuationToken")
+
+    async def list_stale_presign_attempts_page(
+        self, before: datetime, continuation: str | None = None, *, namespace: str
+    ) -> tuple[list[str], str | None]:
+        prefix = f"{namespace}/promoted/"
+        params = {"Bucket": self.bucket_name, "Prefix": prefix}
+        if continuation:
+            params["ContinuationToken"] = continuation
+        async with self._client() as s3:
+            response = await s3.list_objects_v2(**params)
+        keys = [
+            obj["Key"] for obj in response.get("Contents", [])
+            if re.fullmatch(re.escape(prefix) + r"[0-9a-f]{32}/[0-9a-f]{32}/[^/]+", obj["Key"])
+            and obj["LastModified"] < before
+        ]
+        return keys, response.get("NextContinuationToken")
+
+    async def promote_presigned_upload(
+        self, staged_key: str, final_key: str, *, expected_size: int
+    ) -> None:
+        """Conditionally copy staged object to a final, un-signed key.
+
+        CopySourceIfMatch closes the HEAD-to-copy source-change race on S3.
+        The signed PUT URL has permission for staged_key only.
+        """
+        async with self._client(copy_once=True) as s3:
+            source = await s3.head_object(Bucket=self.bucket_name, Key=staged_key)
+            if int(source["ContentLength"]) != expected_size:
+                raise ValueError("staged object size changed before copy")
+            etag = source["ETag"]
+            await s3.copy_object(
+                Bucket=self.bucket_name,
+                Key=final_key,
+                CopySource={"Bucket": self.bucket_name, "Key": staged_key},
+                CopySourceIfMatch=etag,
+            )
+            try:
+                result = await s3.head_object(Bucket=self.bucket_name, Key=final_key)
+                if int(result["ContentLength"]) != expected_size:
+                    raise ValueError("promoted object size differs from validated size")
+            except Exception:
+                await s3.delete_object(Bucket=self.bucket_name, Key=final_key)
+                raise
 
     async def file_exists(self, save_path: str) -> bool:
         """

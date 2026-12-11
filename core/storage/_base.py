@@ -10,6 +10,7 @@ from urllib.parse import quote
 from collections.abc import Callable
 from typing import Any
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from core.utils import chunk_byte_count
@@ -166,7 +167,7 @@ class FileStorageInterface:
         """
         raise NotImplementedError
 
-    async def generate_presigned_upload_url(self, save_path: str, expires_in: int = 900) -> Optional[str]:
+    async def generate_presigned_upload_url(self, save_path: str, expires_in: int = 900, content_length: int | None = None) -> Optional[str]:
         """
         生成预签名上传URL
         :param save_path: 文件保存路径
@@ -174,6 +175,27 @@ class FileStorageInterface:
         :return: 预签名URL，如果不支持直传则返回None
         """
         return None  # 默认不支持直传，使用代理模式
+
+    async def get_file_size(self, save_path: str) -> int:
+        """Return the actual object size; direct-upload backends must implement this."""
+        raise NotImplementedError
+
+    async def list_stale_presign_uploads_page(
+        self, before: datetime, continuation: str | None = None, *, namespace: str
+    ) -> tuple[list[str], str | None]:
+        """Return a page of stale staging keys, when the backend supports listing."""
+        return [], None
+
+    async def list_stale_presign_attempts_page(
+        self, before: datetime, continuation: str | None = None, *, namespace: str
+    ) -> tuple[list[str], str | None]:
+        return [], None
+
+    async def promote_presigned_upload(
+        self, staged_key: str, final_key: str, *, expected_size: int
+    ) -> None:
+        """Promote a verified staged object to a different, final key."""
+        raise NotImplementedError
 
     async def file_exists(self, save_path: str) -> bool:
         """

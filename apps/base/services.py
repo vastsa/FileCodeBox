@@ -5,6 +5,7 @@ codes for malformed requests, rate limiting); this module owns the business
 workflow: quota reservation, storage writes, share-record creation, and
 failure rollback/cleanup.
 """
+import hashlib
 import os
 
 from fastapi import HTTPException, UploadFile
@@ -17,14 +18,18 @@ from core.storage import FileStorageInterface, StoredDownload, StoredFile, stora
 
 from apps.base.file_validation import validate_upload_file
 from apps.base.local_share import build_local_ref_download, is_local_ref
-from apps.base.models import FileCodes, PresignUploadSession, UploadChunk
+from apps.base.models import FileCodes, PresignUploadAttempt, PresignUploadSession, StorageReservation, UploadChunk
+from apps.base.presign_lock import presign_session_lock
 from apps.base.quota import release_storage, reserve_storage
-from apps.base.utils import build_file_path, get_expire_info
+from apps.base.utils import build_file_path, get_expire_info, validate_expire_parameters
+from core.utils import get_now
 
 import uuid
+import datetime
 
 # 预签名上传会话有效期（秒）
 PRESIGN_SESSION_EXPIRES = 900  # 15分钟
+MAX_UNRESOLVED_PRESIGN_ATTEMPTS = 2
 
 
 def stored_file_of(code: FileCodes) -> StoredFile:
@@ -102,6 +107,28 @@ class FileUploadService:
     @staticmethod
     def _storage() -> FileStorageInterface:
         return storages[settings.file_storage]()
+
+    @staticmethod
+    def presign_namespace() -> str:
+        prefix = settings.storage_path.strip("/")
+        digest = hashlib.sha256(prefix.encode("utf-8")).hexdigest()
+        return f"presign-v2/{digest}"
+
+    @staticmethod
+    def presign_staging_path(upload_id: str, namespace: str | None = None) -> str:
+        """Untrusted PUT destination, disjoint from final share keys."""
+        return f"{namespace or FileUploadService.presign_namespace()}/staging/{upload_id}"
+
+    @staticmethod
+    def session_staging_path(session: PresignUploadSession) -> str:
+        # Existing sessions used the shared pre-v2 key layout.
+        return session.staging_key or f"presign/staging/{session.upload_id}"
+
+    @staticmethod
+    def presign_attempt_path(
+        upload_id: str, owner: str, file_name: str, namespace: str | None = None
+    ) -> str:
+        return f"{namespace or FileUploadService.presign_namespace()}/promoted/{upload_id}/{owner}/{file_name}"
 
     @staticmethod
     async def generate_file_path(
@@ -358,56 +385,167 @@ class FileUploadService:
 
     @staticmethod
     async def confirm_direct_upload(session: PresignUploadSession) -> str:
-        """预签名直传确认：配额 → 文件存在性 → 建记录 → 会话清理。
+        # The lock remains held across S3 and DB operations. Its fixed, striped
+        # files are never unlinked, so all same-host workers share the inode.
+        with presign_session_lock(session.upload_id) as acquired:
+            if not acquired:
+                raise HTTPException(409, "上传确认正在处理或已完成")
+            current = await PresignUploadSession.filter(id=session.id).first()
+            if not current:
+                raise HTTPException(404, "上传会话不存在")
 
-        预留失败说明配额已耗尽，此时清理远端临时文件与会话后原样抛出。
-        """
-        try:
-            await reserve_storage(
-                f"presign:{session.upload_id}",
-                session.file_size,
-                ttl_seconds=PRESIGN_SESSION_EXPIRES,
-            )
-        except HTTPException:
+            if current.mode == "complete":
+                result = None
+                if current.result_file_id is not None:
+                    result = await FileCodes.filter(id=current.result_file_id).first()
+                else:
+                    # Pre-migration completed sessions stored the final key in
+                    # save_path but did not persist a result id.
+                    result = await FileCodes.filter(
+                        file_path=os.path.dirname(current.save_path),
+                        uuid_file_name=os.path.basename(current.save_path),
+                    ).first()
+                if result is None:
+                    raise HTTPException(404, "上传结果不存在")
+                return result.code
+
+            if current.mode not in {"direct", "confirming"}:
+                raise HTTPException(404, "上传会话不存在")
+            if await current.is_expired():
+                raise HTTPException(404, "上传会话已过期")
+
+            # A confirming row with no owner comes from an older version. If
+            # it already published a share, preserve it rather than duplicating.
+            if current.mode == "confirming" and current.confirm_owner is None:
+                legacy = await FileCodes.filter(
+                    file_path=os.path.dirname(current.save_path),
+                    uuid_file_name=os.path.basename(current.save_path),
+                ).first()
+                if legacy is not None:
+                    changed = await PresignUploadSession.filter(
+                        id=current.id, mode="confirming", confirm_owner=None
+                    ).update(mode="complete", result_file_id=legacy.id)
+                    if changed != 1:
+                        raise HTTPException(409, "上传确认状态已改变")
+                    await release_storage(f"presign:{current.upload_id}")
+                    return legacy.code
+
+            # Validate policy and actual size before creating an S3 copy. The
+            # locked session can still expire while HEAD runs; claim checks it.
+            await validate_expire_parameters(current.expire_value, current.expire_style)
+            staged_key = FileUploadService.session_staging_path(current)
             storage = FileUploadService._storage()
             try:
-                if await storage.file_exists(session.save_path):
-                    await storage.delete_file(
-                        StoredFile(
-                            file_path=os.path.dirname(session.save_path),
-                            uuid_file_name=os.path.basename(session.save_path),
-                        )
+                actual_size = await storage.get_file_size(staged_key)
+            except FileNotFoundError as exc:
+                raise HTTPException(404, "文件未上传或上传失败") from exc
+            except Exception as exc:
+                logger.warning("预签名确认：无法读取暂存对象大小 upload_id=%s", current.upload_id, exc_info=True)
+                raise HTTPException(503, "无法验证上传文件大小，请稍后重试") from exc
+            if actual_size != current.file_size or actual_size > settings.upload_size:
+                changed = await PresignUploadSession.filter(
+                    id=current.id, mode=current.mode, confirm_owner=current.confirm_owner
+                ).update(mode="rejected", confirm_owner=None)
+                if changed:
+                    await rollback_saved_file(
+                        storage, os.path.dirname(staged_key), os.path.basename(staged_key),
+                        context="预签名确认：暂存对象大小不符", upload_id=current.upload_id,
                     )
+                    await release_storage(f"presign:{current.upload_id}")
+                raise HTTPException(400, "实际文件大小与声明不符或超过限制")
+
+            owner = uuid.uuid4().hex
+            namespace = current.presign_namespace or FileUploadService.presign_namespace()
+            final_key = FileUploadService.presign_attempt_path(
+                current.upload_id, owner, current.file_name, namespace
+            )
+            token = f"presign:{current.upload_id}"
+            attempt_token = f"attempt:{owner}"
+            # Reserve and claim together in SQLite. The attempt's reservation
+            # has no normal TTL: a live copy or unresolved crash remains
+            # accounted until publication or verified cleanup.
+            async with in_transaction() as connection:
+                pending = await PresignUploadAttempt.filter(
+                    upload_id=current.upload_id
+                ).using_db(connection).count()
+                if pending >= MAX_UNRESOLVED_PRESIGN_ATTEMPTS:
+                    raise HTTPException(409, "上传尝试尚未清理，请联系管理员")
+                claimed = await PresignUploadSession.filter(
+                    id=current.id, mode=current.mode, confirm_owner=current.confirm_owner,
+                    expires_at__gt=await get_now(),
+                ).using_db(connection).update(
+                    mode="confirming", confirm_owner=owner, presign_namespace=namespace
+                )
+                if claimed != 1:
+                    raise HTTPException(409, "上传确认状态已改变")
+                await reserve_storage(
+                    token, current.file_size, ttl_seconds=PRESIGN_SESSION_EXPIRES,
+                    persist_without_limit=True,
+                )
+                if current.file_size > 0:
+                    held = await StorageReservation.filter(
+                        token=token, size=current.file_size
+                    ).using_db(connection).update(
+                        token=attempt_token, expires_at=datetime.datetime(9999, 12, 31, 23, 59, 59)
+                    )
+                    if held != 1:
+                        raise RuntimeError("confirmation reservation missing")
+                await PresignUploadAttempt.create(
+                    upload_id=current.upload_id, owner=owner, object_key=final_key,
+                    size=current.file_size, using_db=connection,
+                )
+            try:
+                try:
+                    await storage.promote_presigned_upload(staged_key, final_key, expected_size=actual_size)
+                except Exception as exc:
+                    logger.warning("预签名确认：暂存对象提升失败 upload_id=%s", current.upload_id, exc_info=True)
+                    raise HTTPException(503, "无法安全完成上传，请稍后重试") from exc
+
+                # A successful single-attempt CopyObject has returned. A crash
+                # before this marker remains ambiguous and must keep its quota.
+                marked = await PresignUploadAttempt.filter(
+                    upload_id=current.upload_id, owner=owner, object_key=final_key
+                ).update(copy_completed=True)
+                if marked != 1:
+                    raise RuntimeError("confirmation attempt missing")
+
+                # Commit publication and transfer accounting atomically. If the
+                # commit outcome is ambiguous, retain the attempt for cleanup.
+                async with in_transaction() as connection:
+                    code = await FileUploadService.create_file_record(
+                        current.file_name, actual_size, os.path.dirname(final_key),
+                        current.expire_value, current.expire_style,
+                    )
+                    result = await FileCodes.filter(code=code).using_db(connection).get()
+                    changed = await PresignUploadSession.filter(
+                        id=current.id, mode="confirming", confirm_owner=owner
+                    ).using_db(connection).update(
+                        mode="complete", confirm_owner=None, result_file_id=result.id
+                    )
+                    if changed != 1:
+                        raise RuntimeError("confirmation claim lost")
+                    deleted = await PresignUploadAttempt.filter(
+                        upload_id=current.upload_id, owner=owner, object_key=final_key
+                    ).using_db(connection).delete()
+                    if deleted != 1:
+                        raise RuntimeError("confirmation attempt missing")
+                    if current.file_size > 0:
+                        released = await StorageReservation.filter(
+                            token=attempt_token, size=current.file_size
+                        ).using_db(connection).delete()
+                        if released != 1:
+                            raise RuntimeError("confirmation reservation missing")
+
+                await rollback_saved_file(
+                    storage, os.path.dirname(staged_key), os.path.basename(staged_key),
+                    context="预签名确认：清理暂存对象", upload_id=current.upload_id,
+                )
+                return code
             finally:
-                await session.delete()
-                await release_storage(f"presign:{session.upload_id}")
-            raise
+                await PresignUploadSession.filter(
+                    id=current.id, mode="confirming", confirm_owner=owner
+                ).update(mode="direct", confirm_owner=None)
 
-        storage = FileUploadService._storage()
-        if not await storage.file_exists(session.save_path):
-            raise HTTPException(404, "文件未上传或上传失败")
-
-        try:
-            code = await FileUploadService.create_file_record(
-                session.file_name,
-                session.file_size,
-                os.path.dirname(session.save_path),
-                session.expire_value,
-                session.expire_style,
-            )
-        except Exception:
-            await rollback_saved_file(
-                storage,
-                os.path.dirname(session.save_path),
-                os.path.basename(session.save_path),
-                context="预签名确认：记录创建失败",
-                upload_id=session.upload_id,
-            )
-            raise
-
-        await session.delete()
-        await release_storage(f"presign:{session.upload_id}")
-        return code
 
 
 def response_from_download(download: StoredDownload):
