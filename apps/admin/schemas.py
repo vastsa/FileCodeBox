@@ -1,7 +1,9 @@
 import datetime
 from typing import Any, Optional, Union
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from apps.base.upload_grant import UPLOAD_GRANT_TTL_MAX, UPLOAD_GRANT_TTL_MIN
 
 
 class IDData(BaseModel):
@@ -69,3 +71,9 @@ class FileViewPresetData(BaseModel):
 
 class FileViewPresetDeleteData(BaseModel):
     id: str
+
+
+class UploadGrantCreateData(BaseModel):
+    expires_in: int = Field(default=86400, ge=UPLOAD_GRANT_TTL_MIN, le=UPLOAD_GRANT_TTL_MAX)
+    max_uses: int = Field(default=1, ge=1)
+    note: str = Field(default="", max_length=100)

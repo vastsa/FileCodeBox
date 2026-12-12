@@ -14,8 +14,9 @@ from starlette.responses import Response
 from tortoise.expressions import Case, F, Q, When
 
 from apps.base.auth import share_required_login
-from apps.base.models import FileCodes, UploadChunk, PresignUploadSession
+from apps.base.models import FileCodes, UploadChunk, PresignUploadSession, UploadGrant
 from apps.base.quota import release_storage, reserve_storage
+from apps.base.upload_grant import consume_upload_grant
 from apps.base.services import (
     PRESIGN_SESSION_EXPIRES,
     FileUploadService,
@@ -60,12 +61,14 @@ def normalize_share_code(code: str) -> str:
     return str(code or "").strip()
 
 
+# 路由依赖让鉴权先于限流和表单解析执行，函数参数里的 grant 只用来扣次
 @share_api.post("/text/", dependencies=[Depends(share_required_login)])
 async def share_text(
     text: str = Form(...),
     expire_value: int = Form(default=1, gt=0),
     expire_style: str = Form(default="day"),
     ip: str = Depends(ip_limit["upload"]),
+    grant: UploadGrant | None = Depends(share_required_login),
 ):
     validate_expire_style(expire_style)
     text_size = len(text.encode("utf-8"))
@@ -73,6 +76,7 @@ async def share_text(
     if text_size > max_txt_size:
         raise HTTPException(status_code=403, detail="内容过多,建议采用文件形式")
 
+    await consume_upload_grant(grant)
     code = await FileUploadService.create_text_share(text, expire_value, expire_style)
     ip_limit["upload"].add_ip(ip)
     return APIResponse(detail={"code": code})
@@ -84,10 +88,12 @@ async def share_file(
     expire_style: str = Form(default="day"),
     file: UploadFile = File(...),
     ip: str = Depends(ip_limit["upload"]),
+    grant: UploadGrant | None = Depends(share_required_login),
 ):
     file_size = await validate_file_size(file, settings.upload_size)
     await validate_upload_file(file)
     validate_expire_style(expire_style)
+    await consume_upload_grant(grant)
     detail = await FileUploadService.create_file_share(
         file, size=file_size, expire_value=expire_value, expire_style=expire_style
     )
@@ -519,6 +525,7 @@ async def complete_upload(
     upload_id: str,
     data: CompleteUploadModel = Depends(parse_complete_upload),
     ip: str = Depends(ip_limit["upload"]),
+    grant: UploadGrant | None = Depends(share_required_login),
 ):
     # 获取上传基本信息
     chunk_info = await UploadChunk.filter(upload_id=upload_id, chunk_index=-1).first()
@@ -527,6 +534,7 @@ async def complete_upload(
     if chunk_info.completed:
         raise HTTPException(409, "上传会话已完成，仅待清理")
     validate_expire_style(data.expire_style)
+    await consume_upload_grant(grant)
     detail = await FileUploadService.complete_chunked_upload(
         upload_id, chunk_info, data.expire_value, data.expire_style
     )
@@ -624,10 +632,14 @@ async def presign_upload_init(
     "/upload/proxy/{upload_id}", dependencies=[Depends(share_required_login)]
 )
 async def presign_upload_proxy(
-    upload_id: str, file: UploadFile = File(...), ip: str = Depends(ip_limit["upload"])
+    upload_id: str,
+    file: UploadFile = File(...),
+    ip: str = Depends(ip_limit["upload"]),
+    grant: UploadGrant | None = Depends(share_required_login),
 ):
     """代理模式上传，服务器转存到存储后端"""
     session = await _get_valid_session(upload_id, expected_mode="proxy")
+    await consume_upload_grant(grant)
     code = await FileUploadService.commit_proxy_upload(session, file)
     ip_limit["upload"].add_ip(ip)
     return APIResponse(detail={"code": code, "name": session.file_name})
@@ -636,9 +648,14 @@ async def presign_upload_proxy(
 @presign_api.post(
     "/upload/confirm/{upload_id}", dependencies=[Depends(share_required_login)]
 )
-async def presign_upload_confirm(upload_id: str, ip: str = Depends(ip_limit["upload"])):
+async def presign_upload_confirm(
+    upload_id: str,
+    ip: str = Depends(ip_limit["upload"]),
+    grant: UploadGrant | None = Depends(share_required_login),
+):
     """直传确认，客户端完成S3直传后调用获取分享码"""
     session = await _get_valid_session(upload_id, expected_mode="direct")
+    await consume_upload_grant(grant)
     code = await FileUploadService.confirm_direct_upload(session)
     ip_limit["upload"].add_ip(ip)
     return APIResponse(detail={"code": code, "name": session.file_name})

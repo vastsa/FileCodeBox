@@ -13,6 +13,8 @@ import time
 
 from fastapi import Header, HTTPException
 
+from apps.base.models import UploadGrant
+from apps.base.upload_grant import UPLOAD_GRANT_HEADER, get_active_upload_grant
 from core.settings import (
     ADMIN_SESSION_EXPIRE_DEFAULT,
     ADMIN_SESSION_EXPIRE_MAX,
@@ -129,22 +131,18 @@ def _require_admin_payload(authorization: str) -> dict:
     return payload
 
 
-async def share_required_login(authorization: str = Header(default=None)):
-    """
-    验证分享上传权限
-
-    当 settings.open_upload 为False时，要求用户必须登录并具有管理员权限
-    当 settings.open_upload 为True时，允许游客上传
-
-    :param authorization: 认证头信息
-    :param request: 请求对象
-    :return: 验证结果
-    """
-    if not settings.open_upload:
-        if not authorization or not authorization.startswith("Bearer "):
-            raise HTTPException(
-                status_code=403, detail="本站未开启游客上传，如需上传请先登录后台"
-            )
-        _require_admin_payload(authorization)
-
-    return True
+async def share_required_login(
+    authorization: str = Header(default=None),
+    upload_grant: str = Header(default=None, alias=UPLOAD_GRANT_HEADER),
+) -> UploadGrant | None:
+    if settings.open_upload:
+        return None
+    # 先查授权码，防止浏览器残留的过期管理员 token 触发 401
+    if upload_grant:
+        return await get_active_upload_grant(upload_grant)
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(
+            status_code=403, detail="本站未开启游客上传，如需上传请先登录后台"
+        )
+    _require_admin_payload(authorization)
+    return None

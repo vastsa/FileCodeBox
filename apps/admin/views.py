@@ -29,9 +29,11 @@ from apps.admin.schemas import (
     DeleteItem,
     LoginData,
     UpdateFileData,
+    UploadGrantCreateData,
 )
 from core.response import APIResponse
-from apps.base.models import FileCodes, KeyValue
+from apps.base.models import FileCodes, KeyValue, UploadGrant
+from apps.base.upload_grant import create_upload_grant
 from apps.base.quota import owned_storage_queryset
 from tortoise.expressions import Q
 from tortoise.functions import Count, Sum
@@ -616,6 +618,61 @@ async def share_local_file(
         },
     )
     return APIResponse(detail=share_info)
+
+
+async def build_upload_grant_item(grant: UploadGrant) -> dict:
+    return {
+        "id": grant.id,
+        "code_hint": grant.code_hint,
+        "note": grant.note,
+        "expires_at": grant.expires_at,
+        "max_uses": grant.max_uses,
+        "used_count": grant.used_count,
+        "created_at": grant.created_at,
+        "is_active": await grant.is_active(),
+    }
+
+
+@admin_api.get("/upload-grants")
+async def list_upload_grants():
+    grants = await UploadGrant.all().order_by("-created_at")
+    return APIResponse(detail=[await build_upload_grant_item(grant) for grant in grants])
+
+
+@admin_api.post("/upload-grants")
+async def create_upload_grant_view(
+    data: UploadGrantCreateData,
+    file_service: FileService = Depends(get_file_service),
+):
+    grant, code = await create_upload_grant(data.expires_in, data.max_uses, data.note)
+    await file_service.record_admin_activity(
+        action="upload_grant.create",
+        target_type="upload_grant",
+        target_id=grant.id,
+        target_name=grant.code_hint,
+        count=1,
+        meta={"expires_in": data.expires_in, "max_uses": data.max_uses},
+    )
+    return APIResponse(detail={**await build_upload_grant_item(grant), "code": code})
+
+
+@admin_api.delete("/upload-grants/{grant_id}")
+async def delete_upload_grant(
+    grant_id: int,
+    file_service: FileService = Depends(get_file_service),
+):
+    grant = await UploadGrant.filter(id=grant_id).first()
+    if grant is None:
+        raise HTTPException(status_code=404, detail="授权码不存在")
+    await grant.delete()
+    await file_service.record_admin_activity(
+        action="upload_grant.delete",
+        target_type="upload_grant",
+        target_id=grant_id,
+        target_name=grant.code_hint,
+        count=1,
+    )
+    return APIResponse()
 
 
 @admin_api.patch("/file/update")

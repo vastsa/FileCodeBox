@@ -101,6 +101,20 @@ class StorageReservation(models.Model):
     expires_at = fields.DatetimeField(index=True)
 
 
+class UploadGrant(models.Model):
+    id = fields.IntField(pk=True)
+    code_hash = fields.CharField(max_length=64, unique=True)
+    code_hint = fields.CharField(max_length=16)
+    note = fields.CharField(max_length=100, default="")
+    expires_at = fields.DatetimeField(index=True)
+    max_uses = fields.IntField()
+    used_count = fields.IntField(default=0)
+    created_at = fields.DatetimeField(auto_now_add=True)
+
+    async def is_active(self) -> bool:
+        return self.used_count < self.max_uses and self.expires_at > await get_now()
+
+
 file_codes_pydantic = pydantic_model_creator(FileCodes, name="FileCodes")
 upload_chunk_pydantic = pydantic_model_creator(UploadChunk, name="UploadChunk")
 key_value_pydantic = pydantic_model_creator(KeyValue, name="KeyValue")
