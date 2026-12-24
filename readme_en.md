@@ -21,6 +21,12 @@ A lightweight, modern, self-hosted file sharing service. No account required—u
 
 </div>
 
+## Default 2026 theme (master branch)
+
+New installations use **2026**, with pickup and sending on one page and support for dark mode. Upgrades keep the saved theme. To switch, set the theme directory to `themes/2026` in the admin panel. The image still includes 2023 and 2024.
+
+Edit text or links under **Admin → Settings → Site → Footer**. Clear the field to restore the [FileCodeBox repository](https://github.com/vastsa/FileCodeBox) link. For source installs, clone [FileCodeBoxNext](https://github.com/vastsa/FileCodeBoxNext) alongside the backend and run `pnpm install --frozen-lockfile` and `pnpm build:theme` in the frontend directory.
+
 ## Start with one command
 
 ```bash
@@ -81,7 +87,7 @@ See the [MCP integration guide](https://fcb-docs.aiuo.net/en/guide/mcp).
 - [Storage](https://fcb-docs.aiuo.net/en/guide/storage) · local and object storage
 - [Security](https://fcb-docs.aiuo.net/en/guide/security) · rate limits, sessions, and access protection
 - [API reference](https://fcb-docs.aiuo.net/en/api/) · upload, retrieval, and administration
-- [Frontend source](https://github.com/vastsa/FileCodeBoxFronted) · the active 2024 theme
+- [Default 2026 theme](https://github.com/vastsa/FileCodeBoxNext) · [2024 theme](https://github.com/vastsa/FileCodeBoxFronted)
 
 ## Contributing
 

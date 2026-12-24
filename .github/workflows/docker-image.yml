@@ -71,10 +71,13 @@ jobs:
         id: frontend-revisions
         shell: bash
         run: |
+          frontend_2026_ref="$(git ls-remote https://github.com/vastsa/FileCodeBoxNext.git HEAD | cut -f1)"
           frontend_2024_ref="$(git ls-remote https://github.com/vastsa/FileCodeBoxFronted.git HEAD | cut -f1)"
           frontend_2023_ref="$(git ls-remote https://github.com/vastsa/FileCodeBoxFronted2023.git HEAD | cut -f1)"
+          test -n "$frontend_2026_ref"
           test -n "$frontend_2024_ref"
           test -n "$frontend_2023_ref"
+          echo "frontend_2026=$frontend_2026_ref" >> "$GITHUB_OUTPUT"
           echo "frontend_2024=$frontend_2024_ref" >> "$GITHUB_OUTPUT"
           echo "frontend_2023=$frontend_2023_ref" >> "$GITHUB_OUTPUT"
 
@@ -118,6 +121,7 @@ jobs:
           build-args: |
             APP_VERSION=${{ steps.app-version.outputs.value }}
             VCS_REF=${{ steps.source-revision.outputs.value }}
+            FRONTEND_2026_REF=${{ steps.frontend-revisions.outputs.frontend_2026 }}
             FRONTEND_2024_REF=${{ steps.frontend-revisions.outputs.frontend_2024 }}
             FRONTEND_2023_REF=${{ steps.frontend-revisions.outputs.frontend_2023 }}
           cache-from: type=gha

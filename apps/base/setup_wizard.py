@@ -36,6 +36,7 @@ def build_public_config() -> dict:
         "name": settings.name,
         "description": settings.description,
         "explain": settings.page_explain,
+        "footer_content": settings.footer_content,
         "upload_size": settings.upload_size,
         "allowed_file_types": settings.allowed_file_types,
         "expire_style": settings.expire_style,

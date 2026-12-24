@@ -1,3 +1,14 @@
+# 2026 uses pnpm 11; keep the legacy builders on their own toolchains.
+ARG FRONTEND_2026_REF=ca3f09a5708fe10d0a4a2d5440df314097e30b7c
+FROM --platform=$BUILDPLATFORM node:24-alpine AS locker-builder
+ARG FRONTEND_2026_REF
+RUN apk add --no-cache git && npm install --global pnpm@11.18.0
+WORKDIR /build/fronted-2026
+RUN git init && git remote add origin https://github.com/vastsa/FileCodeBoxNext.git && \
+    git fetch --depth 1 origin "${FRONTEND_2026_REF}" && \
+    git checkout --detach FETCH_HEAD && \
+    pnpm install --frozen-lockfile && pnpm run build
+
 # 第一阶段：构建前端主题
 # 前端产物与 CPU 架构无关，使用原生构建平台避免在 QEMU 中运行 Node/pnpm。
 FROM --platform=$BUILDPLATFORM node:24-alpine AS frontend-builder
@@ -32,12 +43,14 @@ RUN git clone --filter=blob:none --no-checkout https://github.com/vastsa/FileCod
 FROM python:3.12-slim-bookworm
 ARG APP_VERSION
 ARG VCS_REF=unknown
+ARG FRONTEND_2026_REF
 ARG FRONTEND_2024_REF=main
 ARG FRONTEND_2023_REF=main
 LABEL author="Lan"
 LABEL email="xzu@live.com"
 LABEL org.opencontainers.image.version="${APP_VERSION}"
 LABEL org.opencontainers.image.revision="${VCS_REF}"
+LABEL org.opencontainers.image.filecodebox.frontend-2026-revision="${FRONTEND_2026_REF}"
 LABEL org.opencontainers.image.filecodebox.frontend-2024-revision="${FRONTEND_2024_REF}"
 LABEL org.opencontainers.image.filecodebox.frontend-2023-revision="${FRONTEND_2023_REF}"
 
@@ -54,6 +67,7 @@ RUN ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && \
     echo 'Asia/Shanghai' > /etc/timezone
 
 # 从构建阶段复制编译好的前端主题
+COPY --from=locker-builder /build/fronted-2026/dist ./themes/2026
 COPY --from=frontend-builder /build/FileCodeBox/themes/2024 ./themes/2024
 COPY --from=frontend-builder /build/fronted-2023/dist ./themes/2023
 

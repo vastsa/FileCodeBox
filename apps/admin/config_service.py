@@ -56,6 +56,13 @@ class ConfigService:
 
     def get_config(self):
         config = dict(settings.items())
+        # 旧站点保存了当时的主题列表。补齐内置主题，不覆盖自定义项和当前选择。
+        choices = list(config.get("themes_choices") or [])
+        known = {item.get("key") for item in choices if isinstance(item, dict)}
+        for theme in settings.default_config["themes_choices"]:
+            if theme["key"] not in known:
+                choices.append(theme)
+        config["themes_choices"] = choices
         config["admin_token"] = ""
         for key in INTERNAL_CONFIG_KEYS:
             config.pop(key, None)
@@ -69,6 +76,9 @@ class ConfigService:
             for key, value in data.items()
             if key in settings.default_config and key not in INTERNAL_CONFIG_KEYS
         }
+
+        if "footer_content" in update_data and not isinstance(update_data["footer_content"], str):
+            raise HTTPException(status_code=400, detail="footer_content 配置值格式错误")
 
         admin_token = update_data.get("admin_token")
         admin_password_changed = False
