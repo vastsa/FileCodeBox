@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.10.0](https://github.com/vastsa/FileCodeBox/compare/v2.9.4...v2.10.0) (2026-12-24)
+
+
+### Features
+
+* default to the 2026 theme and support a configurable footer ([06c555e](https://github.com/vastsa/FileCodeBox/commit/06c555ed177bcb2cae605b2348d3f4caaec59edc))
+
 ## [2.9.4](https://github.com/vastsa/FileCodeBox/compare/v2.9.3...v2.9.4) (2026-12-11)
 
 
