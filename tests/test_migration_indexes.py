@@ -3,6 +3,8 @@
 跑真实迁移链（不 generate_schemas），与部署升级形态一致；用
 EXPLAIN QUERY PLAN 断言索引名出现在执行计划中，避免"建了索引但查询用不上"。
 """
+from copy import deepcopy
+
 import pytest
 from tortoise import Tortoise
 
@@ -22,7 +24,7 @@ async def migrated_db():
     config_module._config_cached_until = 0.0
     if Tortoise._inited:
         await Tortoise.close_connections()
-    await Tortoise.init(config=MEMORY_DB_CONFIG)
+    await Tortoise.init(config=deepcopy(MEMORY_DB_CONFIG))
     conn = Tortoise.get_connection("default")
     await conn.execute_script(
         "CREATE TABLE IF NOT EXISTS migrates ("

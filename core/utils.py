@@ -162,7 +162,7 @@ def verify_password(password: str, hashed: str) -> bool:
     验证密码是否匹配
     支持格式: scrypt$n$r$p$salt$hash（现行）、sha256$salt$hash（历史）、明文（最老）
     """
-    if not hashed:
+    if not isinstance(password, str) or not isinstance(hashed, str) or not hashed:
         return False
 
     if hashed.startswith("scrypt$"):
@@ -183,7 +183,7 @@ def verify_password(password: str, hashed: str) -> bool:
         # OverflowError，一并视为校验失败，避免坏掉的存量哈希影响登录路径。
         except (ValueError, TypeError, OverflowError):
             return False
-        return hmac.compare_digest(password_hash, stored_hash)
+        return hmac.compare_digest(password_hash.encode(), stored_hash.encode())
 
     # sha256 格式: sha256$salt$hash（历史数据，验证逻辑保持原样）
     if hashed.startswith("sha256$"):
@@ -192,10 +192,10 @@ def verify_password(password: str, hashed: str) -> bool:
             return False
         _, salt, stored_hash = parts
         password_hash = hashlib.sha256(f"{salt}{password}".encode()).hexdigest()
-        return hmac.compare_digest(password_hash, stored_hash)
+        return hmac.compare_digest(password_hash.encode(), stored_hash.encode())
 
-    # 旧格式: 明文比较 (兼容迁移前的数据)
-    return hmac.compare_digest(str(password), str(hashed))
+    # compare_digest 的 str 参数仅支持 ASCII；历史明文可能包含中文。
+    return hmac.compare_digest(password.encode(), hashed.encode())
 
 
 def is_password_hashed(password: str) -> bool:
@@ -232,5 +232,11 @@ async def sanitize_filename(filename: str) -> str:
     # 处理空文件名情况
     if not cleaned:
         cleaned = "unnamed_file"
-    # 长度限制（按需调整）
-    return cleaned[:255]
+    # 文件系统按字节限制名称。优先保留扩展名，并为主名至少留出一个完整字符。
+    if len(cleaned.encode()) <= 255:
+        return cleaned
+    stem, suffix = os.path.splitext(cleaned)
+    suffix_bytes = suffix.encode()[: 255 - len(stem[0].encode())]
+    stem_bytes = stem.encode()[: 255 - len(suffix_bytes)]
+    # 分别解码以丢弃边界上的残缺字符；截断后再次去尾，保证重复清洗不变。
+    return (stem_bytes.decode(errors="ignore") + suffix_bytes.decode(errors="ignore")).rstrip("._")

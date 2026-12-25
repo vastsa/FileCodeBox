@@ -5,6 +5,8 @@ codes for malformed requests, rate limiting); this module owns the business
 workflow: quota reservation, storage writes, share-record creation, and
 failure rollback/cleanup.
 """
+import base64
+import hashlib
 import os
 
 from fastapi import HTTPException, UploadFile
@@ -15,11 +17,13 @@ from core.logger import logger
 from core.settings import settings
 from core.storage import FileStorageInterface, StoredDownload, StoredFile, storages
 
-from apps.base.file_validation import validate_upload_file
+from apps.base.file_validation import validate_header_bytes, validate_upload_file
+from apps.base.upload_sessions import retire_presign
+from core.errors import StorageError
 from apps.base.local_share import build_local_ref_download, is_local_ref
 from apps.base.models import FileCodes, PresignUploadSession, UploadChunk
 from apps.base.quota import release_storage, reserve_storage
-from apps.base.utils import build_file_path, get_expire_info
+from apps.base.utils import build_file_path, get_expire_info, validate_expiration
 
 import uuid
 
@@ -206,11 +210,7 @@ class FileUploadService:
     async def complete_chunked_upload(
         upload_id: str, chunk_info: UploadChunk, expire_value: int, expire_style: str
     ) -> dict[str, str]:
-        """分片合并：配额 → 完整性/大小校验 → 合并 → 建分享记录 → 清理分片。
-
-        失败路径的配额释放与清理范围与原实现逐一对齐：
-        完整性校验失败仅抛 400（预留由 TTL 兜底）；合并失败清理分片文件后抛 500。
-        """
+        """Validate before merging. Keep intact parts retryable until publication."""
         if chunk_info.completed:
             raise HTTPException(409, "上传会话已完成，仅待清理")
         storage = FileUploadService._storage()
@@ -251,6 +251,14 @@ class FileUploadService:
         safe_file_name = os.path.basename(save_path) if save_path else ""
         prefix, suffix = os.path.splitext(safe_file_name)
 
+        if not save_path:
+            raise HTTPException(400, "上传会话缺少存储路径，请重新上传")
+        await validate_expiration(expire_value, expire_style)
+        declared = chunk_info.chunk_hash
+        checksum = hashlib.md5(usedforsecurity=False) if declared.startswith("md5:") else None
+        if checksum is not None:
+            for part in completed_chunks:
+                setattr(part, "upload_checksum", checksum)
         try:
             records = {r.chunk_index: r for r in completed_chunks}
             _, file_hash = await storage.merge_chunks(
@@ -260,9 +268,33 @@ class FileUploadService:
                 save_path,
                 records,
             )
-            expired_at, expired_count, used_count, code = await get_expire_info(
-                expire_value, expire_style
-            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except (HTTPException, StorageError):
+            raise
+        except Exception as exc:
+            logger.exception("分片合并失败 upload_id=%s", upload_id)
+            raise HTTPException(500, "文件合并失败，请重试") from exc
+
+        async def cleanup_parts():
+            try:
+                await storage.clean_chunks(upload_id, save_path)
+                await UploadChunk.filter(upload_id=upload_id).delete()
+            except Exception:
+                logger.warning("分片清理失败，等待重试 upload_id=%s", upload_id, exc_info=True)
+
+        try:
+            if (checksum and declared != "md5:" + checksum.hexdigest()) or (
+                declared.startswith("sha256:")
+                and declared != "sha256:" + base64.b64encode(bytes.fromhex(file_hash)).decode()
+            ):
+                # The original pieces no longer represent this file. Do not
+                # offer the same corrupt session as a resume candidate again.
+                await UploadChunk.filter(id=chunk_info.id).update(completed=True)
+                await release_storage(f"chunk:{upload_id}")
+                await cleanup_parts()
+                raise HTTPException(400, "合并文件与声明不符，请重新上传")
+            expired_at, expired_count, used_count, code = await get_expire_info(expire_value, expire_style)
             # 发布记录与会话终态一起提交；即使分享过期删除，会话也不能被复用。
             async with in_transaction() as connection:
                 await FileCodes.create(
@@ -282,32 +314,12 @@ class FileUploadService:
                 )
                 chunk_info.completed = True
                 await chunk_info.save(using_db=connection, update_fields=["completed"])
-            try:
-                await storage.clean_chunks(upload_id, save_path)
-            except Exception:
-                # 分享已创建：不把清理故障伪装成合并失败，保留会话供定时任务重试。
-                logger.warning(
-                    "分片合并完成：清理临时分片文件失败 upload_id=%s",
-                    upload_id,
-                    exc_info=True,
-                )
-            else:
-                await UploadChunk.filter(upload_id=upload_id).delete()
-            await release_storage(f"chunk:{upload_id}")
-            return {"code": code, "name": safe_file_name}
-        except ValueError as e:
-            raise HTTPException(400, str(e))
-        except Exception as e:
-            # 合并失败时清理临时文件
-            try:
-                await storage.clean_chunks(upload_id, save_path)
-            except Exception:
-                logger.warning(
-                    "分片合并失败：清理临时分片文件失败 upload_id=%s",
-                    upload_id,
-                    exc_info=True,
-                )
-            raise HTTPException(500, f"文件合并失败: {str(e)}")
+                await release_storage(f"chunk:{upload_id}")
+        except Exception:
+            await rollback_saved_file(storage, path, safe_file_name, context="分片发布失败", upload_id=upload_id)
+            raise
+        await cleanup_parts()
+        return {"code": code, "name": safe_file_name}
 
     @staticmethod
     async def commit_proxy_upload(
@@ -324,8 +336,8 @@ class FileUploadService:
         )
 
         file_size = await validate_file_size(file, settings.upload_size)
-        await validate_upload_file(file)
-        if abs(file_size - session.file_size) > 1024:
+        await validate_upload_file(file, stored_name=session.file_name)
+        if file_size != session.file_size:
             raise HTTPException(400, "文件大小与声明不符")
 
         storage = FileUploadService._storage()
@@ -335,13 +347,13 @@ class FileUploadService:
             raise HTTPException(500, f"文件保存失败: {str(e)}")
 
         try:
-            code = await FileUploadService.create_file_record(
-                session.file_name,
-                file_size,
-                os.path.dirname(session.save_path),
-                session.expire_value,
-                session.expire_style,
-            )
+            async with in_transaction():
+                code = await FileUploadService.create_file_record(
+                    session.file_name, file_size, os.path.dirname(session.save_path),
+                    session.expire_value, session.expire_style,
+                )
+                await session.delete()
+                await release_storage(f"presign:{session.upload_id}")
         except Exception:
             await rollback_saved_file(
                 storage,
@@ -352,68 +364,52 @@ class FileUploadService:
             )
             raise
 
-        await session.delete()
-        await release_storage(f"presign:{session.upload_id}")
         return code
 
     @staticmethod
     async def confirm_direct_upload(session: PresignUploadSession) -> str:
-        """预签名直传确认：配额 → 文件存在性 → 建记录 → 会话清理。
-
-        预留失败说明配额已耗尽，此时清理远端临时文件与会话后原样抛出。
-        """
-        try:
-            await reserve_storage(
-                f"presign:{session.upload_id}",
-                session.file_size,
-                ttl_seconds=PRESIGN_SESSION_EXPIRES,
-            )
-        except HTTPException:
-            storage = FileUploadService._storage()
-            try:
-                if await storage.file_exists(session.save_path):
-                    await storage.delete_file(
-                        StoredFile(
-                            file_path=os.path.dirname(session.save_path),
-                            uuid_file_name=os.path.basename(session.save_path),
-                        )
-                    )
-            finally:
-                await session.delete()
-                await release_storage(f"presign:{session.upload_id}")
-            raise
-
+        """Publish only an immutable, checked snapshot, never the writable PUT key."""
         storage = FileUploadService._storage()
-        if not await storage.file_exists(session.save_path):
-            raise HTTPException(404, "文件未上传或上传失败")
-
+        path = os.path.join(os.path.dirname(session.save_path), "published").replace("\\", "/")
+        target = f"{path}/{session.file_name}"
         try:
-            code = await FileUploadService.create_file_record(
-                session.file_name,
-                session.file_size,
-                os.path.dirname(session.save_path),
-                session.expire_value,
-                session.expire_style,
+            if not 0 < session.file_size <= settings.upload_size:
+                raise HTTPException(400, "无效的直传文件大小")
+            await reserve_storage(
+                f"presign:{session.upload_id}", session.file_size, ttl_seconds=PRESIGN_SESSION_EXPIRES
             )
+            header = await storage.promote_upload(session.save_path, target, session.file_size)
+            validate_header_bytes(session.file_name, None, header)
+            async with in_transaction():
+                code = await FileUploadService.create_file_record(
+                    session.file_name, session.file_size, path, session.expire_value, session.expire_style
+                )
+                session.mode = "cleanup"
+                await session.save(update_fields=["mode"])
+                await release_storage(f"presign:{session.upload_id}")
         except Exception:
-            await rollback_saved_file(
-                storage,
-                os.path.dirname(session.save_path),
-                os.path.basename(session.save_path),
-                context="预签名确认：记录创建失败",
-                upload_id=session.upload_id,
-            )
+            await rollback_saved_file(storage, path, session.file_name, context="直传发布失败", upload_id=session.upload_id)
+            session.mode = "direct"
+            await retire_presign(session, storage)
             raise
-
-        await session.delete()
-        await release_storage(f"presign:{session.upload_id}")
+        await retire_presign(session, storage)
         return code
 
 
-def response_from_download(download: StoredDownload):
+class WholeFileResponse(FileResponse):
+    """A counted download is one complete transfer, not a set of byte requests."""
+
+    async def __call__(self, scope, receive, send):
+        self.headers["accept-ranges"] = "none"
+        headers = [(k, v) for k, v in scope["headers"] if k.lower() != b"range"]
+        await super().__call__({**scope, "headers": headers}, receive, send)
+
+
+def response_from_download(download: StoredDownload, *, allow_ranges: bool = True):
     """Build the starlette Response for a StoredDownload (view-layer duty)."""
     if download.path is not None:
-        return FileResponse(
+        response_class = FileResponse if allow_ranges else WholeFileResponse
+        return response_class(
             download.path,
             media_type=download.media_type,
             headers=download.headers,

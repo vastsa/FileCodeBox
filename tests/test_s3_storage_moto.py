@@ -27,9 +27,11 @@ S3_SETTINGS = {
 
 
 @pytest.fixture
-async def s3_storage():
+async def s3_storage(monkeypatch):
     """Real in-process moto HTTP server (mock_aws cannot intercept aioboto3's
     aiohttp stack) + S3 config override + bucket creation."""
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
     from core.settings import settings
     from moto.server import ThreadedMotoServer
 
@@ -87,10 +89,15 @@ class TestS3ObjectBasics:
         assert await s3_storage.file_exists("share/data/f.bin") is False
 
     async def test_presigned_upload_url_targets_bucket_and_key(self, s3_storage):
-        url = await s3_storage.generate_presigned_upload_url("share/data/f.bin", 900)
+        url = await s3_storage.generate_presigned_upload_url("share/data/f.bin", 900, file_size=7)
+        assert "content-length" in url
         assert "drill-bucket" in url
         assert "share/data/f.bin" in url  # key 必须出现在 URL（path 或签名参数）
         assert "X-Amz-Signature" in url
+        s3_storage.signature_version = "s3v2"
+        assert await s3_storage.generate_presigned_upload_url("source", file_size=7) is None
+        await s3_storage.save_file(io.BytesIO(b"payload"), "share/data/v2.bin")
+        assert await s3_storage.file_exists("share/data/v2.bin")
 
     async def test_get_file_url_proxy_uses_local_dispatch(self, s3_storage):
         """proxy 模式必须走本地 /share/download 分发（取件计数/前置 404 生效）。"""
@@ -110,6 +117,8 @@ class TestS3ObjectBasics:
         )
         direct = await s3_storage.get_file_url(file_code)
         assert direct.startswith("http") and "drill-bucket" in direct
+        assert "response-content-disposition=attachment" in direct
+        assert "response-content-type=application%2Foctet-stream" in direct
 
 
 @pytest.mark.asyncio
@@ -203,3 +212,67 @@ class TestS3ChunkMerge:
                 Bucket="drill-bucket", Key="share/data/x/chunks/upm/0.part"
             )
         assert head["Metadata"]["chunk-hash"] == "cafe" * 16
+
+
+async def test_direct_publish_validates_snapshot_and_retires_reusable_put(initialized_client, s3_storage):
+    import asyncio
+    from datetime import timedelta
+
+    import aiohttp
+
+    from apps.base.models import FileCodes, PresignUploadSession
+    from apps.base.upload_sessions import retire_presign
+    from core.utils import get_now
+    from tests.test_integration_journey import _set_db_config
+
+    for name, value in {**S3_SETTINGS, "s3_endpoint_url": s3_storage.endpoint_url}.items():
+        await _set_db_config(name, value)
+    client = initialized_client
+    init = await client.post("/presign/upload/init", json={"file_name": "doc.txt", "file_size": 4})
+    detail = init.json()["detail"]
+    assert detail["mode"] == "direct"
+    url = detail["upload_url"]
+    upload_id = detail["upload_id"]
+    confirm = f"/presign/upload/confirm/{upload_id}"
+    async with aiohttp.ClientSession() as http:
+        async with http.put(url, data=b"abcd") as put:
+            assert put.status == 200
+        results = await asyncio.gather(client.post(confirm), client.post(confirm))
+        assert sorted(r.status_code for r in results) == [200, 404]
+        record = await FileCodes.get()
+        assert record.size == 4
+        session = await PresignUploadSession.get(upload_id=upload_id)
+        assert session.mode == "cleanup"
+        assert await record.get_file_path() != session.save_path
+        async with http.put(url, data=b"efgh") as put:
+            assert put.status == 200
+        session.expires_at = await get_now() - timedelta(seconds=1)
+        await retire_presign(session, s3_storage)
+        async with s3_storage._client() as s3:
+            obj = await s3.get_object(Bucket=s3_storage.bucket_name, Key=await record.get_file_path())
+            assert await obj["Body"].read() == b"abcd"
+            assert obj["ContentDisposition"] == "attachment"
+            assert not await PresignUploadSession.all().exists()
+            assert not await s3_storage.file_exists(session.save_path)
+
+
+@pytest.mark.parametrize("name,declared,status", [("doc.bin", 9, 400), ("doc.png", 4, 403)])
+async def test_direct_rejects_inconsistent_objects(db, s3_storage, name, declared, status):
+    from datetime import timedelta
+    from fastapi import HTTPException
+    from apps.base.models import FileCodes, PresignUploadSession
+    from apps.base.services import FileUploadService
+    from core.utils import get_now
+
+    session = await PresignUploadSession.create(
+        upload_id="invalid", file_name=name, file_size=declared, mode="direct",
+        save_path=f"staging/{name}", expires_at=await get_now() + timedelta(minutes=10),
+    )
+    await s3_storage.save_file(io.BytesIO(b"data"), session.save_path)
+    with pytest.raises((StorageError, HTTPException)) as error:
+        await FileUploadService.confirm_direct_upload(session)
+    assert error.value.status_code == status
+    assert not await FileCodes.all().exists()
+    async with s3_storage._client() as s3:
+        result = await s3.list_objects_v2(Bucket=s3_storage.bucket_name, Prefix="staging/")
+        assert result["KeyCount"] == 0

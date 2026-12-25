@@ -99,6 +99,12 @@ def is_type_allowed(file_name: str, content_type: Optional[str] = None) -> bool:
         return True
     normalized_name = (file_name or "").strip().lower()
     normalized_content_type = (content_type or "").strip().lower()
+    if not normalized_content_type and _extension_of(normalized_name) in KNOWN_EXTENSIONS:
+        # Chunk/presign metadata has no MIME field. Infer only for formats
+        # whose actual signature is verified before publication.
+        from mimetypes import guess_type
+
+        normalized_content_type = guess_type("file" + _extension_of(normalized_name))[0] or ""
     return any(
         _match_allow_rule(rule, normalized_name, normalized_content_type)
         for rule in allowed
@@ -185,9 +191,12 @@ async def read_upload_header(file: UploadFile, size: int = 64) -> bytes:
     return header or b""
 
 
-async def validate_upload_file(file: UploadFile) -> None:
-    header = await read_upload_header(file)
-    validate_file_magic(file.filename or "", file.content_type, header)
+async def validate_upload_file(file: UploadFile, *, stored_name: str | None = None) -> None:
+    from urllib.parse import unquote
+    from core.utils import sanitize_filename
+
+    name = stored_name or await sanitize_filename(unquote(file.filename or ""))
+    validate_file_magic(name, file.content_type, await read_upload_header(file))
 
 
 def validate_header_bytes(

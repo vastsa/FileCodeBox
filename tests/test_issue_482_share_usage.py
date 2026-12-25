@@ -139,7 +139,7 @@ class ShareUsageSecurityTests(unittest.TestCase):
             second = await views.download_file(key=key, code=record.code, ip="127.0.0.1")
 
         self.assertEqual(first.body, b"downloaded:" + record.code.encode())
-        self.assertEqual(second.code, 404)
+        self.assertEqual(second.status_code, 404)
         await record.refresh_from_db()
         self.assertEqual(record.expired_count, 0)
         self.assertEqual(record.used_count, 1)

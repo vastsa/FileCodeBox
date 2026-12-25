@@ -1,6 +1,7 @@
+import base64
 import hashlib
 import hmac
-import os
+import re
 import uuid
 from datetime import timedelta
 from urllib.parse import unquote
@@ -10,7 +11,7 @@ from typing import Optional, Tuple, Union
 from fastapi import APIRouter, Form, Request, UploadFile, File, Depends, HTTPException
 from pydantic import BaseModel, ValidationError
 from starlette import status
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 from tortoise.expressions import Case, F, Q, When
 
 from apps.base.auth import share_required_login
@@ -24,7 +25,8 @@ from apps.base.services import (
     stored_file_of,
     validate_file_size,
 )
-from core.storage import StoredFile, build_attachment_headers
+from apps.base.upload_sessions import retire_presign, serialized_upload, upload_guard
+from core.storage import build_attachment_headers
 from core.logger import logger
 from apps.base.schemas import (
     SelectFileModel,
@@ -37,6 +39,7 @@ from apps.base.utils import (
     ip_limit,
     get_chunk_file_path_name,
     validate_expire_style,
+    validate_expiration,
 )
 from apps.base.local_share import is_local_ref
 from core.response import APIResponse
@@ -102,6 +105,8 @@ async def get_code_file_by_code(
     if not normalized_code:
         return False, "文件不存在"
     file_code = await FileCodes.filter(code=normalized_code).first()
+    if not file_code and normalized_code.isascii() and normalized_code != normalized_code.upper():
+        file_code = await FileCodes.filter(code=normalized_code.upper()).first()
     if not file_code:
         return False, "文件不存在"
     if await file_code.is_expired() and check:
@@ -203,11 +208,11 @@ async def get_code_file(code: str, ip: str = Depends(ip_limit["error"])):
     has, file_code = await get_code_file_by_code(code)
     if not has:
         ip_limit["error"].add_ip(ip)
-        return APIResponse(code=404, detail=file_code)
+        return JSONResponse(APIResponse(code=404, detail=file_code).model_dump(), status_code=404)
 
     assert isinstance(file_code, FileCodes)
     if not await consume_file_usage(file_code):
-        return APIResponse(code=404, detail="文件已过期")
+        return JSONResponse(APIResponse(code=404, detail="文件已过期").model_dump(), status_code=404)
     if file_code.text is not None:
         filename = f"{file_code.prefix or 'Text'}{file_code.suffix or '.txt'}"
         return Response(
@@ -215,7 +220,9 @@ async def get_code_file(code: str, ip: str = Depends(ip_limit["error"])):
             media_type="text/plain",
             headers=build_attachment_headers(filename),
         )
-    return response_from_download(await get_stored_download(file_code, file_storage))
+    return response_from_download(
+        await get_stored_download(file_code, file_storage), allow_ranges=file_code.expired_count < 0
+    )
 
 
 @share_api.post("/select/")
@@ -257,14 +264,16 @@ async def download_file(key: str, code: str, ip: str = Depends(ip_limit["error"]
         raise HTTPException(status_code=403, detail="下载鉴权失败")
     has, file_code = await get_code_file_by_code(normalized_code)
     if not has:
-        return APIResponse(code=404, detail=file_code)
+        return JSONResponse(APIResponse(code=404, detail=file_code).model_dump(), status_code=404)
     assert isinstance(file_code, FileCodes)
     if not await consume_file_usage(file_code):
-        return APIResponse(code=404, detail="文件已过期")
+        return JSONResponse(APIResponse(code=404, detail="文件已过期").model_dump(), status_code=404)
     return (
         APIResponse(detail=file_code.text)
-        if file_code.text
-        else response_from_download(await get_stored_download(file_code, file_storage))
+        if file_code.text is not None
+        else response_from_download(
+            await get_stored_download(file_code, file_storage), allow_ranges=file_code.expired_count < 0
+        )
     )
 
 
@@ -294,10 +303,39 @@ async def parse_complete_upload(request: Request) -> CompleteUploadModel:
 
 
 @chunk_api.post("/upload/init/", dependencies=[Depends(share_required_login)])
-async def init_chunk_upload(data: InitChunkUploadModel = Depends(parse_init_chunk_upload)):
+async def start_chunk_upload(
+    request: Request, response: Response, data: InitChunkUploadModel = Depends(parse_init_chunk_upload)
+):
+    # A public file fingerprint is not proof of ownership. Only return a
+    # previous session to a browser that already possesses its random ID.
+    fingerprint = hashlib.sha256(f"{data.file_name}:{data.file_hash}".encode()).hexdigest()[:24]
+    cookie = f"fcb_resume_{fingerprint}"
+    # Bound the cookie header even after many different uploads in a day.
+    others = [name for name in request.cookies if re.fullmatch(r"fcb_resume_[a-f0-9]{24}", name) and name != cookie]
+    for stale in others[:-15]:
+        response.delete_cookie(stale, path=request.url.path)
+    previous = request.cookies.get(cookie)
+    if previous:
+        async with upload_guard(previous):
+            result = await init_chunk_upload(data, previous)
+    else:
+        result = await init_chunk_upload(data)
+    response.set_cookie(
+        cookie, result.detail["upload_id"], httponly=True, samesite="strict",
+        secure=request.url.scheme == "https", path=request.url.path,
+        max_age=max(1, int(settings.chunk_expire_hours)) * 3600,
+    )
+    return result
+
+
+MAX_CHUNK_BYTES = 16 * 1024 * 1024
+MAX_CHUNKS = 10000
+
+
+async def init_chunk_upload(data: InitChunkUploadModel, previous: str | None = None):
     safe_file_name = await sanitize_filename(unquote(data.file_name or ""))
     validate_file_type(safe_file_name)
-    if data.file_size < 0 or data.chunk_size <= 0:
+    if data.file_size <= 0 or not 0 < data.chunk_size <= MAX_CHUNK_BYTES:
         raise HTTPException(400, "无效的文件大小或分片大小")
     if data.file_size > settings.upload_size:
         max_size_mb = settings.upload_size / (1024 * 1024)
@@ -306,41 +344,39 @@ async def init_chunk_upload(data: InitChunkUploadModel = Depends(parse_init_chun
         )
 
     total_chunks = (data.file_size + data.chunk_size - 1) // data.chunk_size
+    if total_chunks > MAX_CHUNKS:
+        raise HTTPException(400, "分片数量超过上限，请增大分片大小")
 
-    # 断点续传：检查是否存在相同文件的未完成上传会话
-    existing_session = await UploadChunk.filter(
-        chunk_hash=data.file_hash,
-        chunk_index=-1,
-        completed=False,
-        file_size=data.file_size,
-        file_name=safe_file_name,
-    ).first()
-
-    if existing_session:
-        if not existing_session.save_path:
-            await UploadChunk.filter(upload_id=existing_session.upload_id).delete()
-            await release_storage(f"chunk:{existing_session.upload_id}")
-        else:
+    # Only resume identifiers that can be checked against the merged bytes.
+    checksum = data.file_hash
+    if re.fullmatch(r"[0-9a-f]{64}", checksum):
+        checksum = "sha256:" + base64.b64encode(bytes.fromhex(checksum)).decode()
+    elif not re.fullmatch(r"md5:[0-9a-f]{32}", checksum):
+        previous = None  # Legacy sample fingerprints cannot safely skip parts.
+        checksum = "legacy"
+    if previous:
+        existing = await UploadChunk.filter(
+            upload_id=previous, chunk_index=-1, completed=False,
+            chunk_hash__in=[data.file_hash, checksum], file_size=data.file_size,
+            file_name=safe_file_name, save_path__isnull=False,
+        ).first()
+        if existing and existing.save_path and existing.chunk_size <= MAX_CHUNK_BYTES:
             await reserve_storage(
-                f"chunk:{existing_session.upload_id}",
-                existing_session.file_size,
-                ttl_seconds=max(
-                    1, int(getattr(settings, "chunk_expire_hours", 24))
-                )
-                * 3600,
+                f"chunk:{previous}", existing.file_size,
+                ttl_seconds=max(1, int(settings.chunk_expire_hours)) * 3600,
             )
-            uploaded_chunks = await UploadChunk.filter(
-                upload_id=existing_session.upload_id, completed=True, chunk_index__gte=0
+            # Legacy SHA-shaped values could be samples. On resume the full
+            # content must match, even for clients using the old wire format.
+            existing.chunk_hash = checksum
+            existing.created_at = await get_now()
+            await existing.save(update_fields=["chunk_hash", "created_at"])
+            uploaded = await UploadChunk.filter(
+                upload_id=previous, completed=True, chunk_index__gte=0
             ).values_list("chunk_index", flat=True)
-            return APIResponse(
-                detail={
-                    "existed": False,
-                    "upload_id": existing_session.upload_id,
-                    "chunk_size": existing_session.chunk_size,
-                    "total_chunks": existing_session.total_chunks,
-                    "uploaded_chunks": list(uploaded_chunks),
-                }
-            )
+            return APIResponse(detail={
+                "existed": False, "upload_id": previous, "chunk_size": existing.chunk_size,
+                "total_chunks": existing.total_chunks, "uploaded_chunks": list(uploaded),
+            })
 
     # 创建新的上传会话
     upload_id = uuid.uuid4().hex
@@ -359,7 +395,7 @@ async def init_chunk_upload(data: InitChunkUploadModel = Depends(parse_init_chun
             total_chunks=total_chunks,
             file_size=data.file_size,
             chunk_size=data.chunk_size,
-            chunk_hash=data.file_hash,
+            chunk_hash=data.file_hash if checksum.startswith("sha256:") else checksum,
             file_name=safe_file_name,
             save_path=save_path,
         )
@@ -381,6 +417,7 @@ async def init_chunk_upload(data: InitChunkUploadModel = Depends(parse_init_chun
     "/upload/chunk/{upload_id}/{chunk_index}",
     dependencies=[Depends(share_required_login)],
 )
+@serialized_upload
 async def upload_chunk(
     upload_id: str,
     chunk_index: int,
@@ -392,6 +429,8 @@ async def upload_chunk(
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="上传会话不存在")
     if chunk_info.completed:
         raise HTTPException(409, "上传会话已完成，仅待清理")
+    if not 0 < chunk_info.chunk_size <= MAX_CHUNK_BYTES or chunk_info.total_chunks > MAX_CHUNKS:
+        raise HTTPException(400, "分片配置超限，请重新上传")
     if chunk_info.file_size > settings.upload_size:
         max_size_mb = settings.upload_size / (1024 * 1024)
         raise HTTPException(
@@ -461,6 +500,7 @@ async def upload_chunk(
 
 
 @chunk_api.delete("/upload/{upload_id}", dependencies=[Depends(share_required_login)])
+@serialized_upload
 async def cancel_upload(upload_id: str):
     """取消上传并清理临时文件"""
     chunk_info = await UploadChunk.filter(upload_id=upload_id, chunk_index=-1).first()
@@ -507,7 +547,7 @@ async def get_upload_status(upload_id: str):
             "chunk_size": chunk_info.chunk_size,
             "total_chunks": chunk_info.total_chunks,
             "uploaded_chunks": list(uploaded_chunks),
-            "progress": len(uploaded_chunks) / chunk_info.total_chunks * 100,
+            "progress": len(uploaded_chunks) / max(1, chunk_info.total_chunks) * 100,
         }
     )
 
@@ -515,6 +555,7 @@ async def get_upload_status(upload_id: str):
 @chunk_api.post(
     "/upload/complete/{upload_id}", dependencies=[Depends(share_required_login)]
 )
+@serialized_upload
 async def complete_upload(
     upload_id: str,
     data: CompleteUploadModel = Depends(parse_complete_upload),
@@ -526,6 +567,8 @@ async def complete_upload(
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="上传会话不存在")
     if chunk_info.completed:
         raise HTTPException(409, "上传会话已完成，仅待清理")
+    if not 0 < chunk_info.chunk_size <= MAX_CHUNK_BYTES or not 0 < chunk_info.total_chunks <= MAX_CHUNKS:
+        raise HTTPException(400, "分片配置超限，请重新上传")
     validate_expire_style(data.expire_style)
     detail = await FileUploadService.complete_chunked_upload(
         upload_id, chunk_info, data.expire_value, data.expire_style
@@ -551,11 +594,10 @@ async def _get_valid_session(
 ) -> PresignUploadSession:
     """获取并验证会话"""
     session = await PresignUploadSession.filter(upload_id=upload_id).first()
-    if not session:
+    if not session or session.mode == "cleanup":
         raise HTTPException(404, "上传会话不存在")
     if await session.is_expired():
-        await session.delete()
-        await release_storage(f"presign:{upload_id}")
+        await retire_presign(session, storages[settings.file_storage]())
         raise HTTPException(404, "上传会话已过期")
     if expected_mode and session.mode != expected_mode:
         raise HTTPException(400, f"此会话不支持{expected_mode}模式")
@@ -567,13 +609,14 @@ async def presign_upload_init(
     data: PresignUploadInitRequest, ip: str = Depends(ip_limit["upload"])
 ):
     """初始化预签名上传，S3返回直传URL，其他存储返回代理URL"""
-    validate_file_type(data.file_name)
+    validate_file_type(await sanitize_filename(unquote(data.file_name)))
     if data.file_size > settings.upload_size:
         raise HTTPException(
             403,
             f"文件大小超过限制，最大为 {settings.upload_size / (1024 * 1024):.2f} MB",
         )
     validate_expire_style(data.expire_style)
+    await validate_expiration(data.expire_value, data.expire_style)
 
     upload_id = uuid.uuid4().hex
     reservation_token = f"presign:{upload_id}"
@@ -586,7 +629,7 @@ async def presign_upload_init(
         )
         storage: FileStorageInterface = storages[settings.file_storage]()
         presigned_url = await storage.generate_presigned_upload_url(
-            save_path, PRESIGN_SESSION_EXPIRES
+            save_path, PRESIGN_SESSION_EXPIRES, file_size=data.file_size
         )
         mode = "direct" if presigned_url else "proxy"
         proxy_urls = build_proxy_upload_urls(upload_id)
@@ -623,6 +666,7 @@ async def presign_upload_init(
 @presign_api.put(
     "/upload/proxy/{upload_id}", dependencies=[Depends(share_required_login)]
 )
+@serialized_upload
 async def presign_upload_proxy(
     upload_id: str, file: UploadFile = File(...), ip: str = Depends(ip_limit["upload"])
 ):
@@ -636,6 +680,7 @@ async def presign_upload_proxy(
 @presign_api.post(
     "/upload/confirm/{upload_id}", dependencies=[Depends(share_required_login)]
 )
+@serialized_upload
 async def presign_upload_confirm(upload_id: str, ip: str = Depends(ip_limit["upload"])):
     """直传确认，客户端完成S3直传后调用获取分享码"""
     session = await _get_valid_session(upload_id, expected_mode="direct")
@@ -650,7 +695,7 @@ async def presign_upload_confirm(upload_id: str, ip: str = Depends(ip_limit["upl
 async def presign_upload_status(upload_id: str):
     """查询上传会话状态"""
     session = await PresignUploadSession.filter(upload_id=upload_id).first()
-    if not session:
+    if not session or session.mode == "cleanup":
         raise HTTPException(404, "上传会话不存在")
 
     return APIResponse(
@@ -667,24 +712,12 @@ async def presign_upload_status(upload_id: str):
 
 
 @presign_api.delete("/upload/{upload_id}", dependencies=[Depends(share_required_login)])
+@serialized_upload
 async def presign_upload_cancel(upload_id: str):
     """取消上传会话"""
     session = await PresignUploadSession.filter(upload_id=upload_id).first()
-    if not session:
+    if not session or session.mode == "cleanup":
         raise HTTPException(404, "上传会话不存在")
 
-    if session.mode == "direct":
-        storage: FileStorageInterface = storages[settings.file_storage]()
-        try:
-            if await storage.file_exists(session.save_path):
-                temp_file_code = StoredFile(
-                    file_path=os.path.dirname(session.save_path),
-                    uuid_file_name=os.path.basename(session.save_path),
-                )
-                await storage.delete_file(temp_file_code)
-        except Exception:
-            logger.warning("取消预签名会话：清理临时文件失败 upload_id=%s", upload_id, exc_info=True)
-
-    await session.delete()
-    await release_storage(f"presign:{upload_id}")
+    await retire_presign(session, storages[settings.file_storage]())
     return APIResponse(detail={"message": "上传会话已取消"})

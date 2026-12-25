@@ -1,6 +1,7 @@
 import asyncio
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi import HTTPException
 
@@ -10,7 +11,7 @@ from apps.base.dependencies import IPRateLimit
 from apps.base.file_validation import detect_file_kind, validate_file_magic, validate_file_type
 from apps.base.utils import ip_limit
 from core.settings import settings
-from core.utils import hash_password
+from core.utils import hash_password, sanitize_filename
 
 
 from tests.helpers import SettingsOverrideMixin
@@ -76,6 +77,7 @@ class LoginRateLimitTests(SettingsOverrideMixin, unittest.TestCase):
         self.assertFalse(ip_limit["login"].check_ip("203.0.113.10"))
 
     def test_successful_login_does_not_consume_failure_quota(self):
+        ip_limit["login"].add_ip("198.51.100.8")
         result = asyncio.run(
             admin_views.login(
                 data=LoginData(password="correct-password-123"), ip="198.51.100.8"
@@ -83,6 +85,38 @@ class LoginRateLimitTests(SettingsOverrideMixin, unittest.TestCase):
         )
         self.assertIn("token", result.detail)
         self.assertTrue(ip_limit["login"].check_ip("198.51.100.8"))
+        self.assertNotIn("198.51.100.8", ip_limit["login"].ips)
+
+    def test_concurrent_logins_reserve_before_verifying(self):
+        async def scenario():
+            attempts = [
+                admin_views.login(LoginData(password="wrong-password"), ip="203.0.113.10")
+                for _ in range(8)
+            ]
+            return await asyncio.gather(*attempts, return_exceptions=True)
+
+        with patch.object(admin_views, "verify_password", return_value=False) as verify:
+            outcomes = asyncio.run(scenario())
+        self.assertEqual(verify.call_count, 3)
+        self.assertCountEqual([e.status_code for e in outcomes], [401] * 3 + [423] * 5)
+
+
+class SanitizedFilenameTests(unittest.IsolatedAsyncioTestCase):
+    async def test_utf8_limit_extension_and_idempotence(self):
+        for name, suffix in (
+            ("../" + "文件" * 100 + ".txt", ".txt"),
+            ("📦" * 100 + ".文档", ".文档"),
+            ("a" * 254 + "_more", ""),
+            ("b" * 256 + ".zip", ".zip"),
+            ("../.??_", "unnamed_file"),
+            ("🚀." + "大" * 150, ""),
+        ):
+            with self.subTest(name=name):
+                cleaned = await sanitize_filename(name)
+                self.assertTrue(cleaned)
+                self.assertLessEqual(len(cleaned.encode()), 255)
+                self.assertTrue(cleaned.endswith(suffix))
+                self.assertEqual(await sanitize_filename(cleaned), cleaned)
 
 
 class DockerRuntimeUserTests(unittest.TestCase):

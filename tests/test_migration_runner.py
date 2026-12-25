@@ -2,6 +2,8 @@
 and failure propagation. Runs the REAL migrations (001-008) against an
 in-memory database — the same code path a deployment upgrade takes.
 """
+from copy import deepcopy
+
 import pytest
 from tortoise import Tortoise
 
@@ -22,7 +24,7 @@ async def fresh_db():
     config_module._config_cached_until = 0.0
     if Tortoise._inited:
         await Tortoise.close_connections()  # 清掉前一个用例的 :memory: 连接
-    await Tortoise.init(config=MEMORY_DB_CONFIG)
+    await Tortoise.init(config=deepcopy(MEMORY_DB_CONFIG))
     await Tortoise.get_connection("default").execute_script(
         "CREATE TABLE IF NOT EXISTS migrates ("
         "id INTEGER PRIMARY KEY AUTOINCREMENT, "
@@ -47,6 +49,19 @@ class TestMigrationRunner:
         await execute_migrations()
         registered = await _registered()
         assert registered == EXPECTED, "迁移必须按文件名序完整执行并登记"
+
+    async def test_resume_partial_ddl_from_another_directory(self, fresh_db, tmp_path, monkeypatch):
+        from apps.base.migrations import migrations_001
+
+        monkeypatch.chdir(tmp_path)
+        conn = Tortoise.get_connection("default")
+        await migrations_001.migrate()
+        await conn.execute_query('ALTER TABLE filecodes ADD file_hash VARCHAR(128)')
+        await execute_migrations()
+        assert await _registered() == EXPECTED
+        await conn.execute_query("DELETE FROM migrates WHERE migration_file IN (?, ?)", [EXPECTED[1], EXPECTED[3]])
+        await execute_migrations()
+        assert sorted(await _registered()) == EXPECTED
 
     async def test_rerun_is_idempotent(self, fresh_db):
         """重复执行：已登记的迁移全部跳过，登记不重复。"""

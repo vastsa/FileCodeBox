@@ -1,5 +1,6 @@
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
+from contextlib import contextmanager
 from ipaddress import ip_address, ip_network
 from typing import Iterable, TypedDict
 from fastapi import HTTPException, Request
@@ -86,6 +87,7 @@ class IPRateLimit:
         # Ordered by last activity (oldest first) so capacity eviction and the
         # periodic cleanup are both O(1)/O(expired) instead of a full rebuild.
         self.ips: OrderedDict[str, _IPRecord] = OrderedDict()
+        self._pending: Counter[str] = Counter()
         self.count = count
         self.minutes = minutes
         self.max_ips = max(1, max_ips)
@@ -94,19 +96,39 @@ class IPRateLimit:
         # minutes is mutable at runtime via apps.base.config._sync_ip_limits.
         return float(self.minutes) * 60
 
-    def check_ip(self, ip: str) -> bool:
+    def _active_record(self, ip: str, now: float) -> _IPRecord | None:
         record = self.ips.get(ip)
-        if record is None:
-            return True
-        if record["count"] >= self.count:
-            if record["last_seen"] + self._window_seconds() > time.monotonic():
-                return False
+        if record and record["last_seen"] + self._window_seconds() <= now:
             self.ips.pop(ip, None)
-        return True
+            return None
+        return record
+
+    def check_ip(self, ip: str) -> bool:
+        record = self._active_record(ip, time.monotonic())
+        return (record["count"] if record else 0) + self._pending[ip] < self.count
+
+    @contextmanager
+    def reserve_attempt(self, ip: str):
+        # 在事件循环内同步检查并预占，异步校验期间也不能超过配额。
+        if not self.check_ip(ip) or (ip not in self._pending and len(self._pending) >= self.max_ips):
+            raise HTTPException(status_code=423, detail="请求次数过多，请稍后再试")
+        self._pending[ip] += 1
+        try:
+            yield
+        except BaseException:
+            self.add_ip(ip)
+            raise
+        else:
+            # 成功只清除已完成的失败，不能释放其他并发请求的预占。
+            self.ips.pop(ip, None)
+        finally:
+            self._pending[ip] -= 1
+            if not self._pending[ip]:
+                del self._pending[ip]
 
     def add_ip(self, ip: str) -> int:
         now = time.monotonic()
-        record = self.ips.get(ip)
+        record = self._active_record(ip, now)
         if record is None:
             record = {"count": 0, "last_seen": now}
             self.ips[ip] = record
@@ -125,7 +147,7 @@ class IPRateLimit:
         window = self._window_seconds()
         while self.ips:
             _, record = next(iter(self.ips.items()))
-            if record["last_seen"] + window >= now:
+            if record["last_seen"] + window > now:
                 break
             self.ips.popitem(last=False)
 

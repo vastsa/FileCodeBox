@@ -7,12 +7,22 @@ password upgrades the stored hash in place.
 import asyncio
 import time
 import hashlib
+import threading
 import unittest
+
+import pytest
+from fastapi import HTTPException
 
 from tests.helpers import SettingsOverrideMixin, close_db, init_memory_db
 
 from apps.admin import views as admin_views
+from apps.admin.config_service import ConfigService
+from apps.admin.schemas import LoginData
+from apps.base.config import ensure_security_settings, initialize_system
+from apps.base.dependencies import IPRateLimit
 from apps.base.models import KeyValue
+from apps.base.utils import ip_limit
+from core.security import is_config_initialized, prepare_security_config
 from core.settings import settings
 from core.utils import (
     hash_password,
@@ -36,6 +46,16 @@ class PasswordHashSchemeTests(unittest.TestCase):
         self.assertFalse(verify_password("other", sha_hash))
         self.assertTrue(verify_password("plain", "plain"))
         self.assertFalse(verify_password("plain", "other-plain"))
+
+    def test_chinese_plaintext_survives_migration(self):
+        password = "旧密码"
+        self.assertTrue(verify_password(password, password))
+        self.assertFalse(verify_password("不对", password))
+        self.assertFalse(verify_password(password, "sha256$salt$错误"))
+        self.assertTrue(is_config_initialized({"admin_token": password}))
+        result = prepare_security_config({"admin_token": password})
+        self.assertTrue(result.password_hashed)
+        self.assertTrue(verify_password(password, result.config["admin_token"]))
 
     def test_scheme_detection_helpers(self):
         scrypt_hash = hash_password("x")
@@ -150,3 +170,59 @@ class ConfigCacheTests(unittest.TestCase):
                 await close_db()
 
         asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [{"admin_token": "new-password"}, {"jwt_secret": "k" * 48}])
+async def test_stale_login_rehash_cannot_replace_new_credentials(db, monkeypatch, change):
+    cached = {"admin_token": "old-password", "jwt_secret": "s" * 48}
+    monkeypatch.setattr(settings, "user_config", cached)
+    monkeypatch.setitem(ip_limit, "login", IPRateLimit(count=3, minutes=1))
+    latest = {**cached, **change, "name": "new site"}
+    await KeyValue.create(key="settings", value=latest)
+
+    with pytest.raises(HTTPException) as exc:
+        await admin_views.login(LoginData(password="old-password"), ip="192.0.2.1")
+    assert exc.value.status_code == 401
+    assert (await KeyValue.get(key="settings")).value == latest
+
+
+@pytest.mark.asyncio
+async def test_password_work_runs_off_the_event_loop(db, monkeypatch):
+    monkeypatch.setattr(settings, "user_config", {})
+    loop_thread = threading.get_ident()
+    scrypt = hashlib.scrypt
+    threads = []
+
+    def tracked_scrypt(*args, **kwargs):
+        threads.append(threading.get_ident())
+        return scrypt(*args, **kwargs)
+
+    monkeypatch.setattr(hashlib, "scrypt", tracked_scrypt)
+    await initialize_system("first-password")
+    await ensure_security_settings()
+    await ConfigService().update_config({"admin_token": "  another-password  "})
+    await admin_views.login(LoginData(password="another-password"), ip="192.0.2.1")
+    record = await KeyValue.get(key="settings")
+    record.value = {**record.value, "admin_token": "旧密码"}
+    await record.save()
+    settings.admin_token = "旧密码"
+    await admin_views.login(LoginData(password="旧密码"), ip="192.0.2.1")
+    assert settings.admin_token.startswith("scrypt$")
+    assert threads and loop_thread not in threads
+
+
+@pytest.mark.asyncio
+async def test_login_cannot_sign_with_a_secret_rotated_during_verification(monkeypatch):
+    monkeypatch.setattr(settings, "user_config", {
+        "admin_token": hash_password("old-password"), "jwt_secret": "s" * 48,
+    })
+    monkeypatch.setitem(ip_limit, "login", IPRateLimit(count=3, minutes=1))
+    attempt = asyncio.create_task(
+        admin_views.login(LoginData(password="old-password"), ip="192.0.2.2")
+    )
+    await asyncio.sleep(0)  # 校验已提交到工作线程，主循环可继续处理密钥轮换。
+    settings.jwt_secret = "k" * 48
+    with pytest.raises(HTTPException) as exc:
+        await attempt
+    assert exc.value.status_code == 401

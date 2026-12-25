@@ -92,7 +92,9 @@ class LocalFileClass:
     async def delete(self):
         if not self.path.is_file():
             raise HTTPException(status_code=404, detail="文件不存在")
-        self.path.unlink()
+        # 使用经过边界检查的父目录，但不要跟随最后一级符号链接。
+        parent = resolve_under_local(str(Path(self.file).parent))
+        (parent / self.name).unlink()
 
     async def exists(self):
         return self.path.is_file()

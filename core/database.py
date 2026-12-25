@@ -1,5 +1,4 @@
 import asyncio
-import glob
 import importlib
 import os
 from contextlib import asynccontextmanager
@@ -8,7 +7,7 @@ from typing import IO
 from tortoise import Tortoise
 
 from core.logger import logger
-from core.settings import data_root
+from core.settings import BASE_DIR, data_root
 
 
 _DB_FILE = os.path.join(data_root, "filecodebox.db")
@@ -116,18 +115,10 @@ async def init_db():
 async def execute_migrations():
     """执行数据库迁移"""
     try:
-        # 收集迁移文件
-        migration_files = []
-        for root, dirs, files in os.walk("apps"):
-            if "migrations" in dirs:
-                migration_path = os.path.join(root, "migrations")
-                migration_files.extend(glob.glob(os.path.join(migration_path, "migrations_*.py")))
-
-        # 按文件名排序
-        migration_files.sort()
-
-        for migration_file in migration_files:
-            file_name = os.path.basename(migration_file)
+        # 以项目而非启动工作目录为准，避免从外部目录启动时静默跳过迁移。
+        migration_files = (BASE_DIR / "apps").glob("**/migrations/migrations_*.py")
+        for migration_file in sorted(migration_files):
+            file_name = migration_file.name
 
             # 检查是否已执行
             executed = await Tortoise.get_connection("default").execute_query(
@@ -137,7 +128,7 @@ async def execute_migrations():
             if not executed[1]:
                 logger.info(f"执行迁移: {file_name}")
                 # 导入并执行migration
-                module_path = migration_file.replace("/", ".").replace("\\", ".").replace(".py", "")
+                module_path = ".".join(migration_file.relative_to(BASE_DIR).with_suffix("").parts)
                 try:
                     migration_module = importlib.import_module(module_path)
                     if hasattr(migration_module, "migrate"):

@@ -457,6 +457,29 @@ class FileService:
             "failed": failed,
         }
 
+    @staticmethod
+    async def _file_metadata(*, search_text: bool = False):
+        """Stream metadata for the health rules; only text searches need full bodies."""
+        from tortoise.expressions import Case, When
+
+        last_id = 0
+        fields = [name for name in FileCodes._meta.db_fields if name != "text"]
+        while True:
+            query = FileCodes.filter(id__gt=last_id).order_by("id")
+            if search_text:
+                batch = await query.limit(32)
+            else:
+                batch = await query.only(*fields).annotate(
+                    has_text=Case(When(text__isnull=False, then="yes"), default=None)
+                ).limit(256)
+            if not batch:
+                break
+            for row in batch:
+                if not search_text:
+                    setattr(row, "text", "" if getattr(row, "has_text") else None)
+                yield row
+            last_id = batch[-1].id
+
     async def list_files(
         self,
         page: int,
@@ -477,22 +500,25 @@ class FileService:
         sort_by = self._normalize_sort_by(sort_by)
         reverse = sort_order.strip().lower() != "asc"
 
-        all_files = await FileCodes.all()
         now = await get_now()
-        enriched_files = []
+        matches = []
         summary = {
-            "total_files": len(all_files),
+            "total_files": 0,
             "active_count": 0,
             "expired_count": 0,
             "text_count": 0,
             "file_count": 0,
             "chunked_count": 0,
             **self._empty_health_summary(),
-            "storage_used": sum(file_code.size for file_code in all_files if not is_local_ref(file_code)),
-            "used_count": sum(file_code.used_count for file_code in all_files),
+            "storage_used": 0,
+            "used_count": 0,
         }
 
-        for file_code in all_files:
+        async for file_code in self._file_metadata(search_text=bool(keyword)):
+            summary["total_files"] += 1
+            summary["used_count"] += file_code.used_count
+            if not is_local_ref(file_code):
+                summary["storage_used"] += file_code.size
             item = await self._build_admin_file_item(file_code, now=now)
             if item["is_expired"]:
                 summary["expired_count"] += 1
@@ -508,14 +534,14 @@ class FileService:
 
             if not self._match_admin_file(item, keyword, status, file_type, health):
                 continue
-            enriched_files.append(item)
+            matches.append((self._get_sort_value(item, sort_by), file_code.id))
 
-        enriched_files.sort(
-            key=lambda item: self._get_sort_value(item, sort_by),
-            reverse=reverse,
-        )
+        matches.sort(key=lambda pair: pair[0], reverse=reverse)
         offset = (page - 1) * size
-        return enriched_files[offset : offset + size], len(enriched_files), summary
+        ids = [pk for _, pk in matches[offset : offset + size]]
+        rows = {row.id: row for row in await FileCodes.filter(id__in=ids)} if ids else {}
+        items = [await self._build_admin_file_item(rows[pk], now=now) for pk in ids if pk in rows]
+        return items, len(matches), summary
 
     def _empty_health_summary(self) -> dict[str, int]:
         return {
@@ -553,11 +579,15 @@ class FileService:
             summary["never_retrieved_count"] += 1
 
     async def build_file_health_summary(
-        self, file_codes: list[FileCodes], now: Optional[datetime] = None
+        self, file_codes: list[FileCodes] | None = None, now: Optional[datetime] = None
     ) -> dict[str, int]:
         if now is None:
             now = await get_now()
         summary = self._empty_health_summary()
+        if file_codes is None:
+            async for row in self._file_metadata():
+                self._accumulate_health_summary(summary, await self._build_admin_file_item(row, now=now))
+            return summary
         for file_code in file_codes:
             item = await self._build_admin_file_item(file_code, now=now)
             self._accumulate_health_summary(summary, item)

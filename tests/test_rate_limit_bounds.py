@@ -53,6 +53,26 @@ class IPRateLimitBoundsTests(unittest.TestCase):
             self.assertTrue(limiter.check_ip("198.51.100.9"))
             self.assertNotIn("198.51.100.9", limiter.ips)
 
+    def test_partial_failures_expire_on_check_and_direct_add(self):
+        clock = FakeClock()
+        with mock.patch("time.monotonic", clock):
+            limiter = IPRateLimit(count=3, minutes=1)
+            limiter.add_ip("a")
+            limiter.add_ip("b")
+            clock.now += 60
+            self.assertTrue(limiter.check_ip("a"))
+            self.assertNotIn("a", limiter.ips)
+            self.assertEqual(limiter.add_ip("b"), 1)
+
+    def test_success_keeps_other_in_flight_attempts(self):
+        limiter = IPRateLimit(count=2, minutes=1)
+        with limiter.reserve_attempt("a"):
+            with limiter.reserve_attempt("a"):
+                self.assertFalse(limiter.check_ip("a"))
+            limiter.add_ip("a")
+            self.assertFalse(limiter.check_ip("a"))
+        self.assertNotIn("a", limiter.ips)
+
     def test_remove_expired_compacts_old_entries_only(self):
         clock = FakeClock()
         with mock.patch("time.monotonic", clock):

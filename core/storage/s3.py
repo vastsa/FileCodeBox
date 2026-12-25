@@ -6,6 +6,7 @@ from typing import BinaryIO, Optional
 import aiohttp
 import asyncio
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 import aioboto3
 from botocore.config import Config
 from core.errors import StorageError
@@ -18,6 +19,7 @@ from core.storage._base import (
     S3_MIN_MULTIPART_PART_SIZE,
     StoredDownload,
     StoredFile,
+    attachment_disposition,
     build_attachment_headers,
 )
 
@@ -47,7 +49,8 @@ class S3FileStorage(FileStorageInterface):
     def _client_config(self) -> Config:
         # OSS 等兼容服务不支持默认 flexible checksum 的 aws-chunked trailer。
         config = {
-            "signature_version": self.signature_version,
+            # The settings UI calls Signature V2 "s3v2"; botocore calls it "s3".
+            "signature_version": "s3" if self.signature_version == "s3v2" else self.signature_version,
             "request_checksum_calculation": "when_required",
             "response_checksum_validation": "when_required",
         }
@@ -164,11 +167,14 @@ class S3FileStorage(FileStorageInterface):
             return await get_file_url(file_code.code)
         else:
             async with self._client() as s3:
+                filename = file_code.prefix + file_code.suffix or file_code.uuid_file_name
                 result = await s3.generate_presigned_url(
                     "get_object",
                     Params={
                         "Bucket": self.bucket_name,
                         "Key": file_code.get_file_path(),
+                        "ResponseContentDisposition": attachment_disposition(filename),
+                        "ResponseContentType": "application/octet-stream",
                     },
                     ExpiresIn=3600,
                 )
@@ -292,22 +298,47 @@ class S3FileStorage(FileStorageInterface):
                     # 失败向调用方传播，保留会话供重试，不能当作清理成功。
                     await s3.delete_object(Bucket=self.bucket_name, Key=obj["Key"])
 
-    async def generate_presigned_upload_url(self, save_path: str, expires_in: int = 900) -> Optional[str]:
-        """
-        生成S3预签名上传URL
-        :param save_path: 文件保存路径
-        :param expires_in: URL过期时间（秒），默认15分钟
-        :return: 预签名PUT URL
-        """
+    async def generate_presigned_upload_url(
+        self, save_path: str, expires_in: int = 900, *, file_size: int
+    ) -> Optional[str]:
+        # SigV2 cannot bind Content-Length; CopyObject has a single-object limit.
+        if self.signature_version != "s3v4" or not 0 < file_size <= 5 * 1024**3:
+            return None
         async with self._client() as s3:
-            return await s3.generate_presigned_url(
+            url = await s3.generate_presigned_url(
                 "put_object",
-                Params={
-                    "Bucket": self.bucket_name,
-                    "Key": save_path,
-                },
+                Params={"Bucket": self.bucket_name, "Key": save_path, "ContentLength": file_size},
                 ExpiresIn=expires_in,
             )
+        signed = parse_qs(urlsplit(url).query).get("X-Amz-SignedHeaders", [""])[0]
+        return url if "content-length" in signed.split(";") else None
+
+    async def promote_upload(self, source: str, target: str, expected_size: int) -> bytes:
+        """Snapshot a temporary PUT to a private key; inspect that exact snapshot."""
+        bucket = self.bucket_name
+        async with self._client() as s3:
+            try:
+                source_info = await s3.head_object(Bucket=bucket, Key=source)
+                if source_info["ContentLength"] != expected_size:
+                    raise StorageError(400, "文件大小与声明不符")
+                await s3.copy_object(
+                    Bucket=bucket, Key=target, CopySource={"Bucket": bucket, "Key": source},
+                    CopySourceIfMatch=source_info["ETag"], MetadataDirective="REPLACE",
+                    ContentType="application/octet-stream", ContentDisposition="attachment",
+                )
+                info = await s3.head_object(Bucket=bucket, Key=target)
+                if info["ContentLength"] != expected_size:
+                    raise StorageError(400, "文件大小与声明不符")
+                result = await s3.get_object(Bucket=bucket, Key=target, Range="bytes=0-63")
+                async with result["Body"]:
+                    header = await result["Body"].read(64)
+                if len(header) != min(64, expected_size):
+                    raise StorageError(503, "无法校验直传文件内容")
+                return header
+            except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
+                    raise StorageError(404, "文件未上传或上传失败") from exc
+                raise StorageError(503, "直传文件确认失败") from exc
 
     async def file_exists(self, save_path: str) -> bool:
         """

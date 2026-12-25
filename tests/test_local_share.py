@@ -37,6 +37,14 @@ class LocalFileClassTests(unittest.TestCase):
         self._patch.stop()
         self._tmpdir.cleanup()
 
+    def test_delete_link_preserves_target(self):
+        link = self.root / "local" / "link.txt"
+        target = link.with_name("safe.txt")
+        link.symlink_to(target)
+        asyncio.run(LocalFileService().delete_file("link.txt"))
+        self.assertFalse(link.is_symlink())
+        self.assertEqual(target.read_bytes(), b"ok")
+
     def test_rejects_dotdot_filename(self):
         with self.assertRaises(HTTPException) as ctx:
             LocalFileClass("../etc/passwd")

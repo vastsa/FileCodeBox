@@ -26,7 +26,7 @@ def make_dav_app(root: Path) -> web.Application:
     def _fs_path(request: web.Request) -> Path | None:
         rel = request.match_info.get("path", "")
         target = (root / rel).resolve()
-        if not str(target).startswith(str(root)):
+        if not target.is_relative_to(root):
             return None
         return target
 
@@ -96,7 +96,7 @@ async def dav_storage():
     from core.settings import settings
     from aiohttp.test_utils import TestServer
 
-    root = Path(tempfile.mkdtemp(prefix="fcb-dav-"))
+    root = Path(tempfile.mkdtemp(prefix="fcb-dav-")).resolve()
     app = make_dav_app(root)
     server = TestServer(app)
     await server.start_server()
@@ -145,13 +145,24 @@ class TestWebDAVObjectBasics:
         assert await storage.file_exists("share/data/f.bin") is True
         assert await storage.file_exists("share/data/ghost.bin") is False
 
-    async def test_delete_file_and_empty_parent_dirs(self, dav_storage):
+    async def test_delete_file_preserves_even_empty_parent_dirs(self, dav_storage):
         storage, _ = dav_storage
         await storage.save_file(io.BytesIO(b"payload"), "share/data/2026/01/01/x/f.bin")
         await storage.delete_file(_stored("share/data/2026/01/01/x/f.bin"))
         assert await storage.file_exists("share/data/2026/01/01/x/f.bin") is False
-        # 空父目录被逐级清理（file_exists 对目录 HEAD 也是 404）
-        assert await storage.file_exists("share/data/2026/01/01/x") is False
+        # 目录 DELETE 是递归的，不能根据一次 PROPFIND 判空后再删。
+        assert await storage.file_exists("share/data/2026/01/01/x") is True
+
+    async def test_delete_preserves_sibling_files_and_other_directories(self, dav_storage):
+        storage, root = dav_storage
+        removed = "share/data/2026/01/x/remove.bin"
+        siblings = ("share/data/2026/01/x/keep.bin", "share/data/2026/02/y/keep.bin")
+        for path in (removed, *siblings):
+            await storage.save_file(io.BytesIO(path.encode()), path)
+        await storage.delete_file(_stored(removed))
+        await storage.delete_file(_stored(removed))
+        for path in siblings:
+            assert (root / "dav" / path).read_bytes() == path.encode()
 
     async def test_delete_missing_file_is_accepted(self, dav_storage):
         storage, _ = dav_storage
@@ -217,6 +228,49 @@ class TestWebDAVChunkMerge:
             )
             is False
         )
+
+    async def test_cleanup_is_scoped_and_idempotent(self, dav_storage):
+        storage, root = dav_storage
+        save_path = "share/目录 #1/out.bin"
+        for uid in ("up", "up2"):
+            await storage.save_chunk(uid, 0, b"part", "ignored", save_path)
+        # 旧逻辑把含 /dav/ 的 href 再次拼到 base_url 上，会误删此文件。
+        duplicate = root / "dav/dav/share/目录 #1/chunks/up/0.part"
+        duplicate.parent.mkdir(parents=True)
+        duplicate.write_bytes(b"keep")
+        await storage.clean_chunks("up", save_path)
+        await storage.clean_chunks("up", save_path)
+        assert not (root / "dav/share/目录 #1/chunks/up").exists()
+        assert (root / "dav/share/目录 #1/chunks/up2/0.part").read_bytes() == b"part"
+        assert duplicate.read_bytes() == b"keep"
+
+    @pytest.mark.parametrize("uid", ["", ".", "..", "../other", "/root", r"x\y", "%2e%2e"])
+    async def test_cleanup_rejects_invalid_upload_id(self, dav_storage, uid):
+        storage, _ = dav_storage
+        with pytest.raises(ValueError):
+            await storage.clean_chunks(uid, "share/data/output.bin")
+
+    @pytest.mark.parametrize("status", [207, 307, 403, 500])
+    async def test_cleanup_propagates_failure_and_never_redirects(self, dav_storage, status):
+        from aiohttp.test_utils import TestServer
+
+        storage, _ = dav_storage
+        calls = []
+
+        async def fail_once(request):
+            calls.append((request.method, request.path))
+            if len(calls) == 1:
+                return web.Response(status=status, headers={"Location": "/other/"})
+            return web.Response(status=204)
+
+        app = web.Application()
+        app.router.add_route("*", "/{path:.*}", fail_once)
+        async with TestServer(app) as server:
+            storage.base_url = str(server.make_url("/dav/"))
+            with pytest.raises(StorageError):
+                await storage.clean_chunks("up", "a/f.bin")
+            await storage.clean_chunks("up", "a/f.bin")
+        assert calls == [("DELETE", "/dav/a/chunks/up/")] * 2
 
     async def test_merge_missing_chunk_raises(self, dav_storage):
         storage, _ = dav_storage

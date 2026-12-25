@@ -67,7 +67,7 @@ def get_storage_limit() -> int:
 async def get_storage_usage() -> dict[str, int | None]:
     now = await get_now()
     # SQL 聚合：此函数在每次上传配额检查时调用，禁止全表拉取（D3）
-    used_rows = await owned_storage_queryset().annotate(total=Sum("size")).values("total")
+    used_rows = await owned_storage_queryset().filter(size__gt=0).annotate(total=Sum("size")).values("total")
     reserved_rows = await StorageReservation.filter(expires_at__gt=now).annotate(
         total=Sum("size")
     ).values("total")
@@ -83,7 +83,9 @@ async def get_storage_usage() -> dict[str, int | None]:
 
 
 async def reserve_storage(token: str, size: int, ttl_seconds: int) -> None:
-    requested_size = max(0, int(size))
+    requested_size = int(size)
+    if requested_size < 0:
+        raise HTTPException(400, "文件大小不能为负数")
     limit = get_storage_limit()
     if not limit or requested_size == 0:
         return
@@ -105,8 +107,8 @@ async def reserve_storage(token: str, size: int, ttl_seconds: int) -> None:
             INSERT INTO storagereservation (token, size, expires_at)
             SELECT {ph[0]}, {ph[1]}, {ph[2]}
             WHERE (
-                COALESCE((SELECT SUM(size) FROM filecodes WHERE file_path IS NULL OR file_path != '{LOCAL_REF_MARKER}'), 0)
-                + COALESCE((SELECT SUM(size) FROM storagereservation WHERE expires_at > {ph[3]}), 0)
+                COALESCE((SELECT SUM(size) FROM filecodes WHERE size > 0 AND (file_path IS NULL OR file_path != '{LOCAL_REF_MARKER}')), 0)
+                + COALESCE((SELECT SUM(size) FROM storagereservation WHERE size > 0 AND expires_at > {ph[3]}), 0)
                 + {ph[4]}
             ) <= {ph[5]}
             """,

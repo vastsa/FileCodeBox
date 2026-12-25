@@ -2,6 +2,7 @@
 # @Author  : Lan
 # @File    : views.py
 # @Software: PyCharm
+import asyncio
 import datetime
 from typing import Any
 from collections import Counter
@@ -31,6 +32,8 @@ from apps.admin.schemas import (
     UpdateFileData,
 )
 from core.response import APIResponse
+from apps.base.config import keyvalue_write_lock
+from apps.base.dependencies import get_client_ip
 from apps.base.models import FileCodes, KeyValue
 from apps.base.quota import owned_storage_queryset
 from tortoise.expressions import Q
@@ -58,26 +61,44 @@ def _pick_query_text(*values: Optional[str]) -> Optional[str]:
     return None
 
 
-@admin_api.post("/login")
-async def login(data: LoginData, ip: str = Depends(ip_limit["login"])):
-    # 登录失败计入 IP 频率限制，超过 login_count/login_minute 后暂时锁定
-    if not verify_password(data.password, settings.admin_token):
-        ip_limit["login"].add_ip(ip)
+async def _verify_admin_password(password: str) -> None:
+    checked_token, checked_secret = settings.admin_token, settings.jwt_secret
+    if not await asyncio.to_thread(verify_password, password, checked_token):
         raise HTTPException(status_code=401, detail="密码错误")
 
-    # 透明重哈希：存量 sha256/明文口令在登录成功（已证明持有口令）时升级为 scrypt
-    if password_needs_rehash(settings.admin_token):
+    # 慢哈希放在锁外，签发会话前确认校验期间没有发生改密或密钥轮换。
+    upgraded = None
+    if password_needs_rehash(checked_token):
         try:
-            record = await KeyValue.filter(key="settings").first()
-            if record:
-                stored = dict(record.value or {})
-                stored["admin_token"] = hash_password(data.password)
-                record.value = stored
-                await record.save()
-                settings.admin_token = stored["admin_token"]
-                logger.info("管理员口令已升级为 scrypt 哈希")
+            upgraded = await asyncio.to_thread(hash_password, password)
         except Exception:
             logger.warning("口令哈希升级失败，保持旧格式", exc_info=True)
+
+    async with keyvalue_write_lock:
+        if (settings.admin_token, settings.jwt_secret) != (checked_token, checked_secret):
+            raise HTTPException(status_code=401, detail="管理员凭据已变更，请重新登录")
+        if not upgraded:
+            return
+
+        # 透明升级只能替换刚验证过的旧哈希，保留锁内读取的所有其他配置。
+        record = await KeyValue.filter(key="settings").first()
+        if record is None or not record.value or (
+            record.value.get("admin_token"), record.value.get("jwt_secret")
+        ) != (checked_token, checked_secret):
+            raise HTTPException(status_code=401, detail="管理员凭据已变更，请重新登录")
+        try:
+            record.value = {**record.value, "admin_token": upgraded}
+            await record.save()
+            settings.admin_token = upgraded
+            logger.info("管理员口令已升级为 scrypt 哈希")
+        except Exception:
+            logger.warning("口令哈希升级失败，保持旧格式", exc_info=True)
+
+
+@admin_api.post("/login")
+async def login(data: LoginData, ip: str = Depends(get_client_ip)):
+    with ip_limit["login"].reserve_attempt(ip):
+        await _verify_admin_password(data.password)
 
     expires_in = get_admin_session_expire_seconds()
     token = create_token({"is_admin": True}, expires_in=expires_in)
@@ -143,7 +164,6 @@ async def dashboard(file_service: FileService = Depends(get_file_service)):
     yesterday_end = today_start - datetime.timedelta(microseconds=1)
 
     # 简单计数全部走 SQL 聚合，避免整表载入内存（D3）。
-    # 健康摘要依赖逐行 rules engine（_build_file_status_insights），保留一次遍历。
     total_files = await FileCodes.all().count()
     expired_count = await FileCodes.filter(_expired_predicate(now)).count()
     all_size = await _sum_size(owned_storage_queryset())
@@ -175,9 +195,8 @@ async def dashboard(file_service: FileService = Depends(get_file_service)):
     )
 
     recent_file_codes = await FileCodes.all().order_by("-created_at").limit(8)
-    health_summary = await file_service.build_file_health_summary(
-        await FileCodes.all(), now=now
-    )
+    # 健康摘要由服务分批加载，避免一次载入全部文件。
+    health_summary = await file_service.build_file_health_summary(now=now)
     recent_activities = await file_service.list_admin_activities(limit=8)
     return APIResponse(
         detail={

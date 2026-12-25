@@ -2,12 +2,16 @@ import asyncio
 import copy
 import unittest
 
+import pytest
+
+from apps.admin import config_service
 import apps.admin.views as admin_views
 import apps.base.config as core_config
 from apps.admin.dependencies import create_token, verify_token
 from apps.admin.schemas import LoginData
 from apps.admin.services import ConfigService
 from fastapi import HTTPException
+from apps.base.models import KeyValue
 from apps.base.setup_wizard import parse_setup_options
 from core.security import (
     LEGACY_DEFAULT_ADMIN_TOKEN,
@@ -143,15 +147,6 @@ class AdminJwtTests(SettingsOverrideMixin, unittest.TestCase):
         self.assertEqual(payload["exp"], response.detail["expires_at"])
 
 
-class FakeKeyValue:
-    saved_value = None
-
-    @classmethod
-    async def update_or_create(cls, key, defaults):
-        cls.saved_value = defaults["value"]
-        return None, True
-
-
 async def fake_refresh_settings(force=False):
     return None
 
@@ -207,23 +202,24 @@ class ConfigServiceSecurityTests(SettingsOverrideMixin, unittest.TestCase):
             "admin_token": hash_password("old-admin-password"),
             "jwt_secret": old_secret,
         }
-        import apps.admin.config_service as config_service
+        FakeConfigKeyValue.record = FakeConfigRecord(dict(settings.user_config))
 
         original_key_value = config_service.KeyValue
         original_refresh_settings = config_service.refresh_settings
-        config_service.KeyValue = FakeKeyValue
+        config_service.KeyValue = FakeConfigKeyValue
         config_service.refresh_settings = fake_refresh_settings
-        FakeKeyValue.saved_value = None
+        FakeConfigKeyValue.saved_value = None
         try:
             asyncio.run(ConfigService().update_config({"admin_token": "new-admin-password"}))
         finally:
             config_service.KeyValue = original_key_value
             config_service.refresh_settings = original_refresh_settings
 
-        self.assertIsNotNone(FakeKeyValue.saved_value)
-        self.assertTrue(verify_password("new-admin-password", FakeKeyValue.saved_value["admin_token"]))
-        self.assertNotEqual(FakeKeyValue.saved_value["jwt_secret"], old_secret)
-        self.assertGreaterEqual(len(FakeKeyValue.saved_value["jwt_secret"]), 32)
+        saved = FakeConfigKeyValue.saved_value
+        self.assertIsNotNone(saved)
+        self.assertTrue(verify_password("new-admin-password", saved["admin_token"]))
+        self.assertNotEqual(saved["jwt_secret"], old_secret)
+        self.assertGreaterEqual(len(saved["jwt_secret"]), 32)
 
     def test_initialize_system_sets_admin_password_and_jwt_secret(self):
         original_key_value = core_config.KeyValue
@@ -263,3 +259,70 @@ class ConfigServiceSecurityTests(SettingsOverrideMixin, unittest.TestCase):
         self.assertEqual(FakeConfigKeyValue.saved_value["upload_size"], 50 * 1024 * 1024)
         self.assertEqual(FakeConfigKeyValue.saved_value["error_count"], 6)
         self.assertEqual(FakeConfigKeyValue.saved_value["expire_style"], ["day", "count"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [
+    LEGACY_DEFAULT_ADMIN_TOKEN, f" {LEGACY_DEFAULT_ADMIN_TOKEN} ", "   short   ",
+    123456789, ["password"], None, "sha256$salt$fake", "scrypt$1$2$3$salt$fake",
+])
+async def test_setup_and_change_share_password_policy(db, value):
+    with pytest.raises(ValueError):
+        await core_config.initialize_system(value)
+    assert not await KeyValue.filter(key="settings").exists()
+
+    original = {"admin_token": "existing", "jwt_secret": "x" * 48}
+    await KeyValue.create(key="settings", value=original)
+    with pytest.raises(HTTPException) as exc:
+        await ConfigService().update_config({"admin_token": value, "name": "must not save"})
+    assert exc.value.status_code == 400
+    assert (await KeyValue.get(key="settings")).value == original
+
+
+@pytest.mark.parametrize("password", [123456789, ["password"], LEGACY_DEFAULT_ADMIN_TOKEN])
+async def test_setup_http_rejects_invalid_password_before_initialization(client, password):
+    response = await client.post("/setup", json={
+        "admin_password": password, "confirm_password": password, "expire_style": ["day"],
+    })
+    assert response.status_code == 400
+    assert not await KeyValue.filter(key="settings").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("patch", [
+    {"file_storage": "unknown"}, {"file_storage": ""}, {"file_storage": None},
+    {"file_storage": []}, {"upload_size": 0}, {"upload_size": "-1"},
+    {"max_save_seconds": -1}, {"max_save_seconds": -0.5},
+])
+async def test_reject_invalid_storage_and_upload_limits(db, patch):
+    if "file_storage" not in patch:
+        with pytest.raises(ValueError):
+            await core_config.initialize_system("valid-password", setup_options=patch)
+    with pytest.raises(HTTPException) as exc:
+        await ConfigService().update_config(patch)
+    assert exc.value.status_code == 400
+    assert not await KeyValue.filter(key="settings").exists()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_config_updates_merge_latest_database_snapshot(db, monkeypatch):
+    monkeypatch.setattr(settings, "user_config", {"themes_select": "themes/2024"})
+    monkeypatch.setattr(config_service, "keyvalue_write_lock", asyncio.Lock())
+    original = {
+        "admin_token": "existing", "jwt_secret": "x" * 48,
+        "themes_select": "themes/2026", "footer_content": "最新页脚",
+        "themes_choices": [{"key": "themes/custom"}], "custom_key": 1,
+    }
+    await KeyValue.create(key="settings", value=original)
+    service = ConfigService()
+    await asyncio.gather(
+        service.update_config({"name": "new", "admin_token": "", "jwt_secret": "ignored"}),
+        service.update_config({"upload_size": "1024", "file_storage": "s3", "max_save_seconds": "0"}),
+    )
+    saved = (await KeyValue.get(key="settings")).value
+    assert original.items() <= saved.items()
+    assert saved["name"] == settings.name == "new"
+    assert saved["upload_size"] == settings.upload_size == 1024
+    assert saved["file_storage"] == "s3"
+    assert saved["max_save_seconds"] == 0  # 兼容值：取件逻辑按 7 天计算。
+    assert "themes/2026" in {t["key"] for t in service.get_config()["themes_choices"]}

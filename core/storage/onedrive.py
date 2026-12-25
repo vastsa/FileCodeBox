@@ -1,26 +1,28 @@
-import hashlib
-import os
-import tempfile
-from core.logger import logger
-from typing import BinaryIO, Optional
-
-import aiofiles
-import aiohttp
 import asyncio
-from pathlib import Path
 import datetime
+import hashlib
 import re
-from core.errors import StorageError
-from core.settings import settings
-from core.utils import get_file_url, sanitize_filename
+import tempfile
+from pathlib import Path, PurePosixPath
+from typing import BinaryIO, Iterator, Optional
+from urllib.parse import quote
+
+import aiohttp
 from starlette.background import BackgroundTask
 
+from core.errors import StorageError
+from core.settings import settings
+from core.utils import get_file_url
 from core.storage._base import (
     FileStorageInterface,
     StoredDownload,
     StoredFile,
     build_attachment_headers,
 )
+
+
+# Graph 上传会话的块大小必须是 320 KiB 的倍数。
+_UPLOAD_BLOCK = 5 * 1024 * 1024
 
 
 class OneDriveFileStorage(FileStorageInterface):
@@ -74,55 +76,104 @@ class OneDriveFileStorage(FileStorageInterface):
         )
         return result
 
-    def _get_path_str(self, path):
-        if isinstance(path, str):
-            path = path.replace("\\", "/").replace("//", "/").split("/")
-        elif isinstance(path, Path):
-            path = str(path).replace("\\", "/").replace("//", "/").split("/")
-        else:
-            raise TypeError("path must be str or Path")
-        path[-1] = path[-1].split(".")[0]
-        return "/".join(path)
+    @staticmethod
+    def _get_path_str(path) -> str:
+        normalized = str(path).replace("\\", "/").lstrip("/")
+        parts = normalized.split("/")
+        if parts[-1] in ("", ".") or ".." in parts or ":" in parts[-1]:
+            raise ValueError("无效的 OneDrive 路径")
+        return str(PurePosixPath(normalized))
+
+    @staticmethod
+    def _is_missing(exc) -> bool:
+        return str(getattr(exc, "code", "")).lower() in {"itemnotfound", "404"} or (
+            getattr(getattr(exc, "response", None), "status_code", None) == 404
+        )
+
+    def _ensure_folder(self, parent: PurePosixPath):
+        folder = self.root_path
+        for part in parent.parts:
+            try:
+                folder = folder.get_by_path(quote(part)).get().execute_query()
+            except self._ClientRequestException as e:
+                if not self._is_missing(e):
+                    raise
+                folder = folder.create_folder(part).execute_query()
+        return folder
+
+    def _upload_blocks(self, path: PurePosixPath, blocks: Iterator[bytes]):
+        folder = self._ensure_folder(path.parent)
+        # 小文件走原来的简单上传；大文件只暂存一次，SDK 以本地 basename 为远程文件名。
+        data = bytearray()
+        for block in blocks:
+            if len(data) + len(block) <= _UPLOAD_BLOCK:
+                data.extend(block)
+                continue
+            if not callable(getattr(folder, "resumable_upload", None)):
+                raise StorageError(413, "OneDrive SDK 不支持分块上传，文件不能超过 5 MiB")
+            with tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / path.name
+                with source.open("wb") as f:
+                    f.write(data)
+                    f.write(block)
+                    data.clear()
+                    del block
+                    f.writelines(blocks)
+                folder.resumable_upload(str(source), chunk_size=_UPLOAD_BLOCK).execute_query()
+            return
+        folder.upload(quote(path.name), bytes(data)).execute_query()
 
     async def save_file(
         self, stream: BinaryIO, save_path: str, content_type: Optional[str] = None
     ):
-        """保存文件（自动创建目录；修复旧实现把 save_path 字符串当函数调用的崩溃）"""
-        content = await asyncio.to_thread(stream.read)
-        normalized = str(save_path).replace("\\", "/")
-        name = await sanitize_filename(Path(normalized).name)
-        dir_path = "/".join(normalized.split("/")[:-1])
+        # 业务层生成的 save_path 已清理过；不能只在写入时再次改名。
+        path = PurePosixPath(self._get_path_str(save_path))
+        blocks = iter(lambda: stream.read(256 * 1024), b"")
+        await asyncio.to_thread(self._upload_blocks, path, blocks)
 
-        current_folder = self.root_path
-        for part in dir_path.split("/"):
-            if not part:
-                continue
-            try:
-                current_folder = current_folder.get_by_path(part).get().execute_query()
-            except self._ClientRequestException as e:
-                if e.code == "itemNotFound":
-                    current_folder = current_folder.create_folder(part).execute_query()
-                else:
-                    raise e
-
-        await asyncio.to_thread(
-            lambda: current_folder.get_by_path(name)
-            .upload(name, content)
-            .execute_query()
-        )
-
-    def _delete(self, save_path):
-        path = self._get_path_str(save_path)
+    def _lookup(self, path: PurePosixPath):
         try:
-            self.root_path.get_by_path(path).delete_object().execute_query()
+            return self.root_path.get_by_path(quote(str(path))).get().execute_query()
         except self._ClientRequestException as e:
-            if e.code == "itemNotFound":
-                pass
-            else:
-                raise e
+            if not self._is_missing(e):
+                raise
+            return None
+
+    def _find_file(self, save_path: str, name: str = ""):
+        path = PurePosixPath(self._get_path_str(save_path))
+        item = self._lookup(path)
+        if item is not None and not item.is_folder:
+            return item if item.is_file else None
+
+        # 两种真实旧布局：get_by_path(name).upload(name, ...) 重复了一层；
+        # 更早的版本以首个点前的 UUID 为目录，原始文件名为叶子。
+        # 只查找明确的文件，绝不返回截断路径或目录用于创建链接/递归删除。
+        stem = path.name.partition(".")[0]
+        if item is not None and stem != path.name:
+            legacy = path / path.name
+        elif stem and name not in (".", "..") and not re.search(r"[/\\]", name):
+            legacy = path.parent / stem / (name or path.name)
+        else:
+            return None
+        item = self._lookup(legacy)
+        return item if item is not None and item.is_file and not item.is_folder else None
+
+    def _delete(self, save_path: str, name: str = ""):
+        item = self._find_file(save_path, name)
+        if item is not None:
+            self._delete_item(item)
+
+    def _delete_item(self, item):
+        try:
+            item.delete_object().execute_query()
+        except self._ClientRequestException as e:
+            if not self._is_missing(e):
+                raise
 
     async def delete_file(self, file_code: StoredFile):
-        await asyncio.to_thread(self._delete, file_code.get_file_path())
+        await asyncio.to_thread(
+            self._delete, file_code.get_file_path(), file_code.prefix + file_code.suffix
+        )
 
     def _convert_link_to_download_link(self, link):
         p1 = re.search(r"https://(.+)\.sharepoint\.com", link).group(1)
@@ -131,8 +182,9 @@ class OneDriveFileStorage(FileStorageInterface):
         return f"https://{p1}.sharepoint.com/personal/{p2}/_layouts/52/download.aspx?share={p3}"
 
     def _get_file_url(self, save_path, name):
-        path = self._get_path_str(save_path)
-        remote_file = self.root_path.get_by_path(path + "/" + name)
+        remote_file = self._find_file(save_path, name)
+        if remote_file is None:
+            raise StorageError(404, "文件已过期删除")
         expiration_datetime = datetime.datetime.now(
             tz=datetime.timezone.utc
         ) + datetime.timedelta(hours=1)
@@ -153,7 +205,7 @@ class OneDriveFileStorage(FileStorageInterface):
             except self._ClientRequestException as e:
                 # 对象不存在时前置 404（与 local/S3/WebDAV 语义对齐），
                 # 不再落入外层兜底的 503
-                if str(getattr(e, "code", "")).lower() in {"itemnotfound", "404"}:
+                if self._is_missing(e):
                     raise StorageError(
                         status_code=404, detail="文件已过期删除"
                     ) from e
@@ -213,127 +265,49 @@ class OneDriveFileStorage(FileStorageInterface):
                 f"{file_code.prefix}{file_code.suffix}",
             )
 
-    def _save_chunk(self, chunk_path: str, chunk_data: bytes):
-        """同步保存分片到 OneDrive"""
-        path_parts = chunk_path.replace("\\", "/").split("/")
-        filename = path_parts[-1]
-        dir_path = "/".join(path_parts[:-1])
-        
-        # 确保目录存在
-        current_folder = self.root_path
-        for part in dir_path.split("/"):
-            if part:
-                try:
-                    current_folder = current_folder.get_by_path(part).get().execute_query()
-                except self._ClientRequestException as e:
-                    if e.code == "itemNotFound":
-                        current_folder = current_folder.create_folder(part).execute_query()
-                    else:
-                        raise e
-        
-        # 上传分片
-        current_folder.upload(filename, chunk_data).execute_query()
+    def _chunk_dir(self, upload_id: str, save_path: str) -> PurePosixPath:
+        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", upload_id):
+            raise ValueError("无效的 upload_id")
+        return PurePosixPath(self._get_path_str(save_path)).parent / "chunks" / upload_id
+
+    def _save_chunk(self, path: PurePosixPath, chunk_data: bytes):
+        folder = self._ensure_folder(path.parent)
+        folder.upload(path.name, chunk_data).execute_query()
 
     async def save_chunk(self, upload_id: str, chunk_index: int, chunk_data: bytes, chunk_hash: str, save_path: str):
-        """保存分片到 OneDrive"""
-        chunk_path = str(Path(save_path).parent / "chunks" / upload_id / f"{chunk_index}.part")
-        await asyncio.to_thread(self._save_chunk, chunk_path, chunk_data)
+        path = self._chunk_dir(upload_id, save_path) / f"{chunk_index}.part"
+        await asyncio.to_thread(self._save_chunk, path, chunk_data)
 
     def _read_chunk(self, chunk_path: str) -> bytes:
-        """同步读取分片"""
-        path = self._get_path_str(chunk_path)
-        file_obj = self.root_path.get_by_path(path).get().execute_query()
-        return file_obj.get_content().execute_query().value
-
-    def _upload_merged(self, save_path: str, data: bytes):
-        """同步上传合并后的文件"""
-        path_parts = save_path.replace("\\", "/").split("/")
-        filename = path_parts[-1]
-        dir_path = "/".join(path_parts[:-1])
-        
-        # 确保目录存在
-        current_folder = self.root_path
-        for part in dir_path.split("/"):
-            if part:
-                try:
-                    current_folder = current_folder.get_by_path(part).get().execute_query()
-                except self._ClientRequestException as e:
-                    if e.code == "itemNotFound":
-                        current_folder = current_folder.create_folder(part).execute_query()
-                    else:
-                        raise e
-        
-        current_folder.upload(filename, data).execute_query()
+        # 分片没有旧布局，精确读取 .part，不允许回退到其他文件。
+        item = self.root_path.get_by_path(quote(self._get_path_str(chunk_path))).get().execute_query()
+        return item.get_content().execute_query().value
 
     async def merge_chunks(self, upload_id: str, total_chunks: int, chunk_size: int, save_path: str, chunk_records: dict) -> tuple[str, str]:
-        """合并 OneDrive 上的分片文件，使用临时文件避免内存问题"""
         file_sha256 = hashlib.sha256()
-        chunk_dir = str(Path(save_path).parent / "chunks" / upload_id)
+        chunk_dir = self._chunk_dir(upload_id, save_path)
 
-        # 使用临时文件存储合并数据
-        with tempfile.NamedTemporaryFile(delete=False) as temp_file:
-            temp_path = temp_file.name
+        def verified_chunks():
+            for i in range(total_chunks):
+                chunk_record = self._get_chunk_record(chunk_records, i)
+                try:
+                    chunk_data = self._read_chunk(f"{chunk_dir}/{i}.part")
+                except Exception as e:
+                    raise ValueError(f"分片{i}文件不存在: {e}") from e
+                self._verify_and_hash_chunk(i, chunk_record, chunk_data, file_sha256)
+                yield chunk_data
+                del chunk_data
 
-        try:
-            async with aiofiles.open(temp_path, 'wb') as out_file:
-                for i in range(total_chunks):
-                    chunk_path = f"{chunk_dir}/{i}.part"
-                    chunk_record = self._get_chunk_record(chunk_records, i)
-
-                    try:
-                        chunk_data = await asyncio.to_thread(self._read_chunk, chunk_path)
-                    except Exception as e:
-                        raise ValueError(f"分片{i}文件不存在: {e}")
-
-                    self._verify_and_hash_chunk(i, chunk_record, chunk_data, file_sha256)
-                    await out_file.write(chunk_data)
-                    del chunk_data  # 释放内存
-
-            # 读取临时文件并上传
-            async with aiofiles.open(temp_path, 'rb') as f:
-                merged_content = await f.read()
-            await asyncio.to_thread(self._upload_merged, save_path, merged_content)
-        finally:
-            # 清理临时文件
-            if os.path.exists(temp_path):
-                os.unlink(temp_path)
-
+        path = PurePosixPath(self._get_path_str(save_path))
+        await asyncio.to_thread(self._upload_blocks, path, verified_chunks())
         return save_path, file_sha256.hexdigest()
 
     def _delete_chunk_dir(self, chunk_dir: str):
-        """同步删除分片目录"""
-        try:
-            path = self._get_path_str(chunk_dir)
-            self.root_path.get_by_path(path).delete_object().execute_query()
-        except self._ClientRequestException as e:
-            if e.code != "itemNotFound":
-                raise e
+        self._delete_item(self.root_path.get_by_path(quote(chunk_dir)))
 
     async def clean_chunks(self, upload_id: str, save_path: str):
-        """清理 OneDrive 上的临时分片文件"""
-        chunk_dir = str(Path(save_path).parent / "chunks" / upload_id)
-        try:
-            await asyncio.to_thread(self._delete_chunk_dir, chunk_dir)
-        except Exception as e:
-            logger.warning(f"清理 OneDrive 分片时出错: {e}")
-
-    def _file_exists(self, save_path: str) -> bool:
-        """同步检查文件是否存在"""
-        try:
-            path = self._get_path_str(save_path)
-            self.root_path.get_by_path(path).get().execute_query()
-            return True
-        except self._ClientRequestException as e:
-            if e.code == "itemNotFound":
-                return False
-            raise e
+        chunk_dir = self._chunk_dir(upload_id, save_path)
+        await asyncio.to_thread(self._delete_chunk_dir, str(chunk_dir))
 
     async def file_exists(self, save_path: str) -> bool:
-        """
-        检查文件是否存在于OneDrive
-        :param save_path: 文件路径
-        :return: 文件是否存在
-        """
-        return await asyncio.to_thread(self._file_exists, save_path)
-
-
+        return await asyncio.to_thread(self._find_file, save_path) is not None

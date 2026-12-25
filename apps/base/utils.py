@@ -53,44 +53,31 @@ async def get_chunk_file_path_name(
     return await build_file_path(file_name, upload_id)
 
 
+async def validate_expiration(expire_value: int, expire_style: str) -> int | None:
+    """Validate limits without generating a code or starting the expiry clock."""
+    if not 0 < expire_value <= 2**31 - 1:
+        raise HTTPException(400, "过期值必须是有效正整数")
+    if expire_style == "forever":
+        return None
+    units = {"day": 86400, "hour": 3600, "minute": 60}
+    seconds = units[expire_style] * expire_value if expire_style in units else 86400
+    limit = settings.max_save_seconds if settings.max_save_seconds > 0 else 7 * 86400
+    if seconds > limit:
+        limit_zh, _ = await max_save_times_desc(limit)
+        raise HTTPException(status_code=403, detail=f"{limit_zh}，可换用其他方式")
+    return seconds
+
+
 async def get_expire_info(
     expire_value: int, expire_style: str
 ) -> Tuple[Optional[datetime.datetime], int, int, str]:
-    expired_count, used_count = -1, 0
-    now = await get_now()
-    code = None
-
-    max_save_seconds = settings.max_save_seconds
-    if max_save_seconds <= 0:
-        max_save_seconds = 7 * 24 * 60 * 60
-    max_timedelta = datetime.timedelta(seconds=max_save_seconds)
-
-    expire_styles = {
-        "day": lambda: now + datetime.timedelta(days=expire_value),
-        "hour": lambda: now + datetime.timedelta(hours=expire_value),
-        "minute": lambda: now + datetime.timedelta(minutes=expire_value),
-        "count": lambda: (now + datetime.timedelta(days=1), expire_value),
-        "forever": lambda: (None, None),
-    }
-
-    if expire_style in expire_styles:
-        result = expire_styles[expire_style]()
-        if isinstance(result, tuple):
-            expired_at, extra = result
-            if expire_style == "count":
-                expired_count = extra
-        else:
-            expired_at = result
-        if expired_at and expired_at - now > max_timedelta:
-            limit_zh, _ = await max_save_times_desc(max_save_seconds)
-            raise HTTPException(status_code=403, detail=f"{limit_zh}，可换用其他方式")
-    else:
-        expired_at = now + datetime.timedelta(days=1)
-
-    if not code:
-        code = await get_random_code()
-
-    return expired_at, expired_count, used_count, code
+    seconds = await validate_expiration(expire_value, expire_style)
+    try:
+        expired_at = await get_now() + datetime.timedelta(seconds=seconds) if seconds is not None else None
+    except OverflowError as exc:
+        raise HTTPException(400, "过期时间超出支持范围") from exc
+    expired_count = expire_value if expire_style == "count" else -1
+    return expired_at, expired_count, 0, await get_random_code()
 
 
 def get_code_generate_type() -> str:
@@ -107,7 +94,7 @@ async def get_random_code(style: str | None = None) -> str:
     if code_style == "string":
         code_style = "secret"
 
-    while True:
+    for _ in range(100):
         code = (
             await get_random_num()
             if code_style == "number"
@@ -115,6 +102,7 @@ async def get_random_code(style: str | None = None) -> str:
         )
         if not await FileCodes.filter(code=code).exists():
             return str(code)
+    raise HTTPException(status_code=503, detail="暂无可用提取码，请稍后重试或联系管理员")
 
 
 ip_limit = {

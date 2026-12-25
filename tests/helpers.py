@@ -3,6 +3,8 @@
 Kept unittest-friendly (the legacy suite is unittest-based); pytest fixtures
 live in conftest.py and build on top of these helpers.
 """
+from copy import deepcopy
+
 from tortoise import Tortoise
 
 from core.settings import settings
@@ -44,7 +46,9 @@ async def init_memory_db():
     import apps.base.config as config_module
 
     config_module._config_cached_until = 0.0
-    await Tortoise.init(config=MEMORY_DB_CONFIG)
+    # Tortoise merges later connection settings into the original dictionary.
+    # Never let a file-backed fixture replace this shared :memory: template.
+    await Tortoise.init(config=deepcopy(MEMORY_DB_CONFIG))
     await Tortoise.generate_schemas()
 
 

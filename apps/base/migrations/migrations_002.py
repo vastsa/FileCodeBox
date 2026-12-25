@@ -3,12 +3,18 @@ from tortoise import connections
 
 async def create_upload_chunk_and_update_file_codes_table():
     conn = connections.get("default")
+    # SQLite executescript 可能在迁移登记前已提交了部分 DDL。
+    columns = {row[1] for row in (await conn.execute_query('PRAGMA table_info("filecodes")'))[1]}
+    for name, definition in (
+        ("file_hash", "VARCHAR(128)"),
+        ("is_chunked", "BOOL NOT NULL DEFAULT False"),
+        ("upload_id", "VARCHAR(128)"),
+    ):
+        if name not in columns:
+            await conn.execute_query(f'ALTER TABLE "filecodes" ADD "{name}" {definition}')
     await conn.execute_script(
         """
-        ALTER TABLE "filecodes" ADD "file_hash" VARCHAR(128);
-        ALTER TABLE "filecodes" ADD "is_chunked" BOOL NOT NULL DEFAULT False;
-        ALTER TABLE "filecodes" ADD "upload_id" VARCHAR(128);
-        CREATE TABLE "uploadchunk" (
+        CREATE TABLE IF NOT EXISTS "uploadchunk" (
             id  INTEGER  not null   primary key autoincrement,
             "upload_id" VARCHAR(36) NOT NULL,
             "chunk_index" INT NOT NULL,

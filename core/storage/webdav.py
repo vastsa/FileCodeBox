@@ -2,9 +2,8 @@ import base64
 import hashlib
 import os
 import tempfile
-from core.logger import logger
 from typing import BinaryIO, Optional
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 
 import aiofiles
 import aiohttp
@@ -37,12 +36,15 @@ class WebDAVFileStorage(FileStorageInterface):
             self._initialized = True
 
     def _build_url(self, path: str) -> str:
-        encoded_path = quote(str(path.replace("\\", "/").lstrip("/")).lstrip("/"))
+        relative = str(path).replace("\\", "/").lstrip("/")
+        if ".." in relative.split("/"):
+            raise ValueError("无效的 WebDAV 路径")
+        encoded_path = quote(relative)
         return f"{self.base_url}{encoded_path}"
 
     async def _mkdir_p(self, directory_path: str):
         """递归创建目录（类似mkdir -p）"""
-        path_obj = Path(unquote(directory_path))
+        path_obj = Path(directory_path)
         current_path = ""
 
         async with aiohttp.ClientSession(headers=self.auth_headers) as session:
@@ -63,33 +65,12 @@ class WebDAVFileStorage(FileStorageInterface):
                                     detail=f"目录创建失败: {content[:200]}",
                                 )
 
-    async def _is_dir_empty(self, dir_path: str) -> bool:
-        """检查目录是否为空"""
-        url = self._build_url(dir_path)
-
-        async with aiohttp.ClientSession(headers=self.auth_headers) as session:
-            async with session.request("PROPFIND", url, headers={"Depth": "1"}) as resp:
-                if resp.status != 207:  # 207 是 Multi-Status 响应
-                    return False
-                content = await resp.text()
-                # 如果只有一个 response（当前目录），说明目录为空
-                return content.count("<D:response>") <= 1
-
-    async def _delete_empty_dirs(self, file_path: str, session: aiohttp.ClientSession):
-        """递归删除空目录"""
-        path_obj = Path(file_path)
-        current_path = path_obj.parent
-
-        while str(current_path) != ".":
-            if not await self._is_dir_empty(str(current_path)):
-                break
-
-            url = self._build_url(str(current_path))
-            async with session.delete(url) as resp:
-                if resp.status not in (200, 204, 404):
-                    break
-
-            current_path = current_path.parent
+    @staticmethod
+    def _chunk_dir(upload_id: str, save_path: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", upload_id):
+            raise ValueError("无效的 upload_id")
+        parent = Path(str(save_path).replace("\\", "/")).parent
+        return str(parent / "chunks" / upload_id)
 
     async def save_file(
         self, stream: BinaryIO, save_path: str, content_type: Optional[str] = None
@@ -133,27 +114,28 @@ class WebDAVFileStorage(FileStorageInterface):
             raise StorageError(
                 status_code=503, detail=f"WebDAV连接异常: {str(e)}")
 
-    async def delete_file(self, file_code: StoredFile):
-        """删除WebDAV文件及空目录"""
-        file_path = file_code.get_file_path()
-        url = self._build_url(file_path)
+    async def _delete_path(self, path: str):
+        url = self._build_url(path)
         try:
             async with aiohttp.ClientSession(headers=self.auth_headers) as session:
-                # 删除文件
-                async with session.delete(url) as resp:
+                # 不允许重定向改变 DELETE 目标。207 可能包含部分失败，不能当成成功。
+                async with session.delete(url, allow_redirects=False) as resp:
                     if resp.status not in (200, 204, 404):
-                        content = await resp.text()
                         raise StorageError(
-                            status_code=resp.status,
-                            detail=f"WebDAV删除失败: {content[:200]}",
+                            status_code=resp.status if resp.status >= 400 else 502,
+                            detail=f"WebDAV删除失败: HTTP {resp.status}",
                         )
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            raise StorageError(status_code=503, detail="WebDAV连接异常") from e
 
-                # 使用同一个 session 删除空目录
-                await self._delete_empty_dirs(file_path, session)
-
-        except aiohttp.ClientError as e:
-            raise StorageError(
-                status_code=503, detail=f"WebDAV连接异常: {str(e)}")
+    async def delete_file(self, file_code: StoredFile):
+        # WebDAV 的目录 DELETE 是递归的，判空与删除之间也可能写入新文件。
+        # 只删除目标文件，保留所有父目录。
+        if file_code.uuid_file_name in ("", ".", "..") or any(
+            sep in file_code.uuid_file_name for sep in ("/", "\\")
+        ):
+            raise ValueError("无效的 WebDAV 文件名")
+        await self._delete_path(file_code.get_file_path())
 
     async def get_file_url(self, file_code: StoredFile):
         return await get_file_url(file_code.code)
@@ -227,7 +209,7 @@ class WebDAVFileStorage(FileStorageInterface):
 
     async def save_chunk(self, upload_id: str, chunk_index: int, chunk_data: bytes, chunk_hash: str, save_path: str):
         """保存分片到 WebDAV"""
-        chunk_dir = str(Path(save_path).parent / "chunks" / upload_id)
+        chunk_dir = self._chunk_dir(upload_id, save_path)
         chunk_path = f"{chunk_dir}/{chunk_index}.part"
         
         # 先创建目录结构
@@ -249,7 +231,7 @@ class WebDAVFileStorage(FileStorageInterface):
         使用临时文件避免内存问题
         """
         file_sha256 = hashlib.sha256()
-        chunk_dir = str(Path(save_path).parent / "chunks" / upload_id)
+        chunk_dir = self._chunk_dir(upload_id, save_path)
 
         # 使用临时文件存储合并数据，避免内存问题
         with tempfile.NamedTemporaryFile(delete=False) as temp_file:
@@ -307,38 +289,8 @@ class WebDAVFileStorage(FileStorageInterface):
         return save_path, file_sha256.hexdigest()
 
     async def clean_chunks(self, upload_id: str, save_path: str):
-        """
-        清理 WebDAV 上的临时分片文件
-        :param upload_id: 上传会话ID
-        :param save_path: 文件保存路径
-        """
-        chunk_dir = str(Path(save_path).parent / "chunks" / upload_id)
-        chunk_dir_url = self._build_url(chunk_dir)
-        async with aiohttp.ClientSession(headers=self.auth_headers) as session:
-            try:
-                # 检查分片目录是否存在
-                async with session.request("PROPFIND", chunk_dir_url, headers={"Depth": "1"}) as resp:
-                    if resp.status == 207:  # 207 表示 Multi-Status
-                        # 获取目录下的所有分片文件
-                        xml_data = await resp.text()
-                        file_paths = re.findall(
-                            r'<D:href>(.*?)</D:href>', xml_data)
-                        for file_path in file_paths:
-                            if file_path.endswith(".part"):
-                                # 删除分片文件
-                                file_url = self._build_url(file_path)
-                                async with session.delete(file_url) as delete_resp:
-                                    if delete_resp.status not in (200, 204, 404):
-                                        logger.warning(f"删除分片文件失败: {file_path}")
-
-                        # 删除分片目录
-                        async with session.delete(chunk_dir_url) as delete_resp:
-                            if delete_resp.status not in (200, 204, 404):
-                                logger.warning(f"删除分片目录失败: {chunk_dir_url}")
-                    else:
-                        logger.info(f"分片目录不存在: {chunk_dir_url}")
-            except Exception as e:
-                logger.warning(f"清理 WebDAV 分片时出错: {e}")
+        # 该集合仅属于当前上传会话。直接删除，不解析服务端返回的任意 href。
+        await self._delete_path(self._chunk_dir(upload_id, save_path) + "/")
 
     async def file_exists(self, save_path: str) -> bool:
         """

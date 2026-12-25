@@ -6,9 +6,33 @@ targets. Enforcement applies only with APP_ENV=production so local
 development (minio, dev webdav) keeps working; already-stored values are
 never re-validated.
 """
+import socket
+
 import pytest
 
 from core.security import validate_outbound_endpoint, validate_outbound_hostname
+
+
+@pytest.fixture(autouse=True)
+def endpoint_dns(monkeypatch):
+    """只替换本模块的域名解析；数字地址仍由系统解析，禁止向外查询。"""
+    numeric = socket.getaddrinfo
+    public = {
+        "s3.amazonaws.com", "s3.cn-north-1.amazonaws.com.cn", "example.com",
+        "minio.corp.example.com", "files.example.com", "s3.example.com",
+    }
+    answers = {host: ["8.8.8.8"] for host in public}
+    answers["127.0.0.1.nip.io"] = ["127.0.0.1"]
+    answers["mixed.example.com"] = ["8.8.8.8", "10.0.0.1"]
+
+    def resolve(host, port):
+        return [
+            info
+            for addr in answers.get(host, [host])
+            for info in numeric(addr, port, flags=socket.AI_NUMERICHOST)
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
 
 
 @pytest.fixture
@@ -144,6 +168,10 @@ class TestChangedOnlyEnforcement:
     ):
         monkeypatch.setenv("APP_ENV", "production")
         token = await self._login(initialized_client)
+        # 缓存仍指向内网，但库中已是空值。必须按数据库快照识别这次变更。
+        from core.settings import settings
+
+        monkeypatch.setitem(settings.user_config, "s3_endpoint_url", "http://127.0.0.1:9000")
 
         response = await initialized_client.patch(
             "/admin/config/update",
@@ -174,6 +202,7 @@ class TestChangedOnlyEnforcement:
         "https://0x7f.0x0.0x0.0x1",  # 十六进制 IP
         "https://10.1",           # 速记 = 10.0.0.1
         "https://127.0.0.1.nip.io",  # DNS 映射到 loopback
+        "https://mixed.example.com",  # 不能只检查第一个公网地址
         "https://foo.localhost",  # *.localhost 现代解析器指向 loopback
         "https://[::1]",
         "https://0.0.0.0",
@@ -193,6 +222,7 @@ def test_url_tier_denies_ip_shorthand_and_dns_tricks(production_env, value):
         "10.1",
         "foo.localhost",
         "127.0.0.1.nip.io",
+        "mixed.example.com:9000",
         "[::1]",
         "[::ffff:127.0.0.1]:9000",
     ],

@@ -13,6 +13,21 @@ from core.utils import hash_password, is_password_hashed, verify_password
 JWT_SECRET_MIN_LENGTH = 32
 INTERNAL_CONFIG_KEYS = {"jwt_secret"}
 LEGACY_DEFAULT_ADMIN_TOKEN = "FileCodeBox" + "2023"
+MIN_ADMIN_PASSWORD_LENGTH = 8
+
+
+def validate_admin_password(value: Any) -> str:
+    """仅用于新设密码。历史明文和哈希由迁移、登录路径兼容。"""
+    if not isinstance(value, str):
+        raise ValueError("管理员密码必须是字符串")
+    password = value.strip()
+    if len(password) < MIN_ADMIN_PASSWORD_LENGTH:
+        raise ValueError(f"管理员密码至少需要 {MIN_ADMIN_PASSWORD_LENGTH} 位")
+    if password == LEGACY_DEFAULT_ADMIN_TOKEN:
+        raise ValueError("不能使用旧版默认管理员密码")
+    if password.startswith(("scrypt$", "sha256$")):
+        raise ValueError("管理员密码不能使用哈希格式")
+    return password
 
 
 @dataclass

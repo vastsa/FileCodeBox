@@ -6,6 +6,7 @@ from typing import BinaryIO, Optional
 import aiofiles
 import asyncio
 from pathlib import Path
+from uuid import uuid4
 from core.errors import StorageError
 from core.settings import data_root
 from core.utils import get_file_url, sanitize_filename
@@ -99,16 +100,14 @@ class SystemFileStorage(FileStorageInterface):
         if not chunk_path.parent.exists():
             chunk_path.parent.mkdir(parents=True, exist_ok=True)
         # 使用临时文件写入，确保原子性
-        temp_path = chunk_path.with_suffix('.tmp')
+        temp_path = chunk_path.with_name(f"{uuid4().hex}.tmp")
         try:
             async with aiofiles.open(temp_path, "wb") as f:
                 await f.write(chunk_data)
             # 原子重命名
-            temp_path.rename(chunk_path)
-        except Exception as e:
-            if temp_path.exists():
-                temp_path.unlink()
-            raise e
+            temp_path.replace(chunk_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
 
     async def merge_chunks(self, upload_id: str, total_chunks: int, chunk_size: int, save_path: str, chunk_records: dict) -> tuple[str, str]:
         """
@@ -126,7 +125,7 @@ class SystemFileStorage(FileStorageInterface):
         file_sha256 = hashlib.sha256()
         
         # 使用临时文件写入，确保原子性
-        temp_output = output_path.with_suffix('.merging')
+        temp_output = output_path.with_name(f"{uuid4().hex}.merging")
         try:
             async with aiofiles.open(temp_output, "wb") as out_file:
                 for i in range(total_chunks):
@@ -140,11 +139,9 @@ class SystemFileStorage(FileStorageInterface):
                         self._verify_and_hash_chunk(i, chunk_record, chunk_data, file_sha256)
                         await out_file.write(chunk_data)
             # 原子重命名
-            temp_output.rename(output_path)
-        except Exception as e:
-            if temp_output.exists():
-                temp_output.unlink()
-            raise e
+            temp_output.replace(output_path)
+        finally:
+            temp_output.unlink(missing_ok=True)
         return str(output_path), file_sha256.hexdigest()
 
     async def clean_chunks(self, upload_id: str, save_path: str):
@@ -157,10 +154,7 @@ class SystemFileStorage(FileStorageInterface):
             str(Path(save_path).parent / "chunks" / upload_id)
         )
         if chunk_dir.exists():
-            try:
-                shutil.rmtree(chunk_dir)
-            except Exception as e:
-                logger.warning(f"清理本地分片目录失败: {e}")
+            await asyncio.to_thread(shutil.rmtree, chunk_dir)
         # 清理父级 chunks 目录（如果为空）
         chunks_parent = chunk_dir.parent
         if chunks_parent.exists() and not any(chunks_parent.iterdir()):

@@ -40,10 +40,12 @@ async def setup_submit(request: Request):
         return RedirectResponse(url="/", status_code=303)
 
     data = await read_setup_payload(request)
-    admin_password = str(data.get("admin_password") or "")
-    confirm_password = str(data.get("confirm_password") or "")
+    admin_password = data.get("admin_password")
+    confirm_password = data.get("confirm_password")
     site_name = str(data.get("site_name") or "")
 
+    if not isinstance(admin_password, str) or not isinstance(confirm_password, str):
+        return setup_response(build_setup_page("管理员密码必须是字符串", data), 400)
     if admin_password != confirm_password:
         return setup_response(build_setup_page("两次输入的管理员密码不一致", data), 400)
 

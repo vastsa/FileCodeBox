@@ -62,6 +62,13 @@ class StoredFile:
 S3_MIN_MULTIPART_PART_SIZE = 5 * 1024 * 1024
 
 
+def attachment_disposition(filename: str) -> str:
+    # Older Android download managers ignore filename*. Keep an ASCII fallback.
+    fallback = re.sub(r"[^A-Za-z0-9._ -]", "_", filename).strip(" .") or "download"
+    encoded = quote(filename, safe="")
+    return f'attachment; filename="{fallback}"; filename*=UTF-8\'\'{encoded}'
+
+
 def build_attachment_headers(filename: str, content_length=None) -> dict:
     """所有存储后端统一的下载响应头。
 
@@ -69,20 +76,15 @@ def build_attachment_headers(filename: str, content_length=None) -> dict:
     （/share/download）因此永不内联渲染 HTML/SVG。此函数是唯一构造点，
     新增后端必须复用（tests/test_attachment_guard.py 有源码级 tripwire）。
     """
-    # Older Android download managers ignore filename*. Keep an ASCII fallback
-    # with the extension, without allowing quoted-string/header injection.
-    fallback = re.sub(r"[^A-Za-z0-9._ -]", "_", filename).strip(" .") or "download"
-    encoded_filename = quote(filename, safe="")
-    headers = {
-        "Content-Disposition": (
-            f'attachment; filename="{fallback}"; filename*=UTF-8\'\'{encoded_filename}'
-        )
-    }
+    headers = {"Content-Disposition": attachment_disposition(filename)}
     if content_length is not None:
         headers["Content-Length"] = str(content_length)
     return headers
 
 class FileStorageInterface:
+    async def promote_upload(self, source: str, target: str, expected_size: int) -> bytes:
+        """Return the first 64 bytes of the verified, non-writable snapshot."""
+        raise NotImplementedError("当前存储不支持直传确认")
 
     @staticmethod
     def _get_chunk_record(chunk_records: dict, index: int):
@@ -114,6 +116,10 @@ class FileStorageInterface:
         if len(chunk_data) != expected_size:
             raise ValueError(f"分片{index}大小不符: 期望 {expected_size}, 实际 {len(chunk_data)}")
         file_sha256.update(chunk_data)
+        # The caller may supply a streaming whole-file checksum for resumed uploads.
+        checksum = getattr(chunk_record, "upload_checksum", None)
+        if checksum is not None:
+            checksum.update(chunk_data)
 
     async def save_file(
         self, stream: BinaryIO, save_path: str, content_type: Optional[str] = None
@@ -166,7 +172,9 @@ class FileStorageInterface:
         """
         raise NotImplementedError
 
-    async def generate_presigned_upload_url(self, save_path: str, expires_in: int = 900) -> Optional[str]:
+    async def generate_presigned_upload_url(
+        self, save_path: str, expires_in: int = 900, *, file_size: int
+    ) -> Optional[str]:
         """
         生成预签名上传URL
         :param save_path: 文件保存路径
