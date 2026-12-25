@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.10.2](https://github.com/vastsa/FileCodeBox/compare/v2.10.1...v2.10.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* update 2026 theme revision with mobile, notification and admin UI polish ([c37c66c](https://github.com/vastsa/FileCodeBox/commit/c37c66c7f796ef8225223b877064737a01b6170b))
+
 ## [2.10.1](https://github.com/vastsa/FileCodeBox/compare/v2.10.0...v2.10.1) (2026-12-25)
 
 
