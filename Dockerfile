@@ -1,5 +1,5 @@
 # 2026 uses pnpm 11; keep the legacy builders on their own toolchains.
-ARG FRONTEND_2026_REF=ca3f09a5708fe10d0a4a2d5440df314097e30b7c
+ARG FRONTEND_2026_REF=5eb33a1506b604d8ee414bad92d32c44d50f5a92
 FROM --platform=$BUILDPLATFORM node:24-alpine AS locker-builder
 ARG FRONTEND_2026_REF
 RUN apk add --no-cache git && npm install --global pnpm@11.18.0
