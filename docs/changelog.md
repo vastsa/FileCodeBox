@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.10.1](https://github.com/vastsa/FileCodeBox/compare/v2.10.0...v2.10.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* protect shared files, upload sessions and admin settings ([1efa29c](https://github.com/vastsa/FileCodeBox/commit/1efa29c1786fb5bb292b8c570378e4dbd3f2b9d6))
+
 ## [2.10.0](https://github.com/vastsa/FileCodeBox/compare/v2.9.4...v2.10.0) (2026-12-24)
 
 
