@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.11.0](https://github.com/vastsa/FileCodeBox/compare/v2.10.3...v2.11.0) (2026-12-26)
+
+
+### Features
+
+* add CLI upload, webhooks, parcels, collect boxes, MCP 2.0, E2EE, P2P and PWA ([eff363e](https://github.com/vastsa/FileCodeBox/commit/eff363e6c813062a2599f4acd09410fb207f90c0))
+
 ## [2.10.3](https://github.com/vastsa/FileCodeBox/compare/v2.10.2...v2.10.3) (2026-12-26)
 
 
