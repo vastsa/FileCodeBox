@@ -1,6 +1,6 @@
 # Frontend theme revisions (single source of truth; CI reads these exact pins).
 # 2026 is the active default theme; 2024 and 2023 are frozen (maintenance-only).
-ARG FRONTEND_2026_REF=3f8269a045061e1880273a85f366906875a76b46
+ARG FRONTEND_2026_REF=a61cc7ba34f732d8e4c0e3c45d6f8eb977b04a7f
 ARG FRONTEND_2024_REF=6dfc4aab9357f61c8ad8d02635d209dccc31bc03
 ARG FRONTEND_2023_REF=81ec1cb2b525d805064dafcdedc544ba1286e29b
 
