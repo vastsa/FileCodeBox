@@ -68,3 +68,16 @@ async def test_fresh_and_legacy_overrides(db):
     result = await ConfigService().update_config({'name': 'renamed'})
     assert 'custom' not in result
     assert (await KeyValue.get(key='settings')).value == {**row.value, 'name': 'renamed'}
+
+
+def test_monkeypatched_override_restores_default(monkeypatch):
+    original_user_config = dict(settings.user_config)
+    monkeypatch.setattr(settings, 'upload_size', 1)
+    assert settings.upload_size == 1
+    settings.user_config = original_user_config
+    monkeypatch.undo()
+    assert settings.upload_size == DEFAULT_CONFIG['upload_size']
+    monkeypatch.setattr(settings, 'upload_size', 2)
+    monkeypatch.undo()
+    assert 'upload_size' not in settings.user_config
+    assert settings.upload_size == DEFAULT_CONFIG['upload_size']
