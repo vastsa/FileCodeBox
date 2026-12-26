@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.10.3](https://github.com/vastsa/FileCodeBox/compare/v2.10.2...v2.10.3) (2026-12-26)
+
+
+### Bug Fixes
+
+* isolate theme assets, enforce single-worker mode, pin CI refs and refresh README ([cf76dfc](https://github.com/vastsa/FileCodeBox/commit/cf76dfcb63dc791388beed1d42d87d7a87544398))
+
 ## [2.10.2](https://github.com/vastsa/FileCodeBox/compare/v2.10.1...v2.10.2) (2026-12-25)
 
 
