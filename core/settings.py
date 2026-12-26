@@ -172,6 +172,16 @@ class Settings:
         else:
             self.user_config[key] = value
 
+    def __delattr__(self, key):
+        if key in ["default_config", "user_config"]:
+            super().__delattr__(key)
+        elif key in self.user_config:
+            del self.user_config[key]
+        elif key not in self.default_config:
+            raise AttributeError(
+                f"'{self.__class__.__name__}' object has no attribute '{key}'"
+            )
+
     def unknown_keys(self, config: dict) -> list[str]:
         """Keys in `config` that DEFAULT_CONFIG does not define.
 
