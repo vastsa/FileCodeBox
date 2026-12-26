@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.12.0](https://github.com/vastsa/FileCodeBox/compare/v2.11.0...v2.12.0) (2026-12-26)
+
+
+### Features
+
+* validate configuration updates and protect storage credentials ([2a06a47](https://github.com/vastsa/FileCodeBox/commit/2a06a47e984f8195e78975c46f7e815c79e5db48))
+
 ## [2.11.0](https://github.com/vastsa/FileCodeBox/compare/v2.10.3...v2.11.0) (2026-12-26)
 
 
