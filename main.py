@@ -78,13 +78,11 @@ async def load_config():
     await refresh_settings(force=True)
     await ensure_security_settings()
 
-    # Rate limiters keep per-process state (apps.base.dependencies.IPRateLimit).
-    # With multiple workers each process counts independently, so the effective
-    # threshold scales with the worker count and resets on restart.
-    if settings.server_workers > 1:
+    # Architecture boundary: in-process rate limiters, SQLite single connection,
+    # and lifespan cleanup tasks assume a single async worker process.
+    if settings.server_workers != 1:
         logger.warning(
-            "server_workers=%s：进程内限流在多 worker 下各自独立，阈值将按 worker 数放大；"
-            "如需完整限流请使用单 worker（默认）或改造为共享存储限流",
+            "server_workers=%s 已忽略：当前架构明确为单 worker 异步模式，启动时强制使用 workers=1",
             settings.server_workers,
         )
 
@@ -148,12 +146,14 @@ app.add_exception_handler(404, not_found_handler)
 if __name__ == "__main__":
     import uvicorn
 
+    # Single-worker async design: in-process rate limiters, SQLite single
+    # connection, and in-process background cleanup tasks require workers=1.
     uvicorn.run(
         app="main:app",
         host=settings.server_host,
         port=settings.server_port,
         reload=False,
-        workers=settings.server_workers,
+        workers=1,
         log_level=get_log_level_name(),
         access_log=is_access_log_enabled(),
     )

@@ -23,9 +23,11 @@
 
 ## 2026 默认主题（主分支）
 
-新安装默认使用 **2026**，取件和寄件在同一页面，支持深色模式。升级保留已保存的主题；如需切换，在后台将主题目录设为 `themes/2026`。镜像仍包含 2023、2024 主题。
+新安装默认使用 **2026**，取件和寄件在同一页面，支持深色模式。升级保留已保存的主题；如需切换，在后台将主题目录设为 `themes/2026`。镜像仍内置 **2023、2024** 主题，但两者已冻结为维护模式（仅修兼容与安全问题），新功能统一在 **2026**（`FileCodeBoxNext`）迭代。
 
-在 **后台 → 设置 → 站点 → 页脚** 编辑文字或链接，留空恢复 [FileCodeBox 仓库](https://github.com/vastsa/FileCodeBox)链接。从源码部署时，将 [FileCodeBoxNext](https://github.com/vastsa/FileCodeBoxNext) 与后端放在同级目录，在前端目录执行 `pnpm install --frozen-lockfile` 和 `pnpm build:theme`。
+在 **后台 → 设置 → 站点 → 页脚** 编辑文字或链接，留空恢复 [FileCodeBox 仓库](https://github.com/vastsa/FileCodeBox)链接。主题静态资源支持按目录隔离（`/themes/<name>/assets/*`，同时保留 `/assets/*` 兼容旧主题）。从源码部署时，将 [FileCodeBoxNext](https://github.com/vastsa/FileCodeBoxNext) 与后端放在同级目录，在前端目录执行 `pnpm install --frozen-lockfile` 和 `pnpm build:theme`。
+
+> **部署说明**：当前架构明确为**单 worker 异步模式**（基于 SQLite WAL、进程内限流与内置清理任务，`server_workers` 固定为 `1`）。如需多副本高可用部署，需先引入外部数据库与共享限流存储。
 
 ## 一条命令开始
 

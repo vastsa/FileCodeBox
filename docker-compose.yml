@@ -13,7 +13,7 @@ services:
       - APP_ENV=production
       - LOG_LEVEL=warning
       - ACCESS_LOG=false
-      - WORKERS=1
+      # 架构明确为单 worker 异步模式（SQLite + 进程内限流 + 内置清理任务）
     logging:
       driver: json-file
       options:

@@ -24,7 +24,7 @@ On first startup, the system uses default configuration from `core/settings.py`.
 | `keywords` | string | `FileCodeBox, 文件快递柜...` | Site keywords, used for SEO |
 | `server_host` | string | `0.0.0.0` | Service listening address |
 | `server_port` | int | `12345` | Service listening port |
-| `server_workers` | int | `1` | Worker count; keep one worker for SQLite deployments |
+| `server_workers` | int | `1` | Fixed to `1` (single-worker async mode; any other value is rejected with HTTP 400) |
 
 ### Notification Settings
 
@@ -32,6 +32,7 @@ On first startup, the system uses default configuration from `core/settings.py`.
 |---------|------|---------|-------------|
 | `notify_title` | string | `系统通知` | Notification title |
 | `notify_content` | string | Welcome message | Notification content, supports HTML |
+| `footer_content` | string | `""` | Custom footer HTML; empty shows the official repository link in theme 2026 |
 | `page_explain` | string | Legal disclaimer | Footer explanation text |
 | `robots_text` | string | `User-agent: *\nDisallow: /` | robots.txt content |
 
@@ -80,10 +81,10 @@ Expiration methods explained:
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
-| `themes_select` | string | `themes/2024` | Currently active theme |
+| `themes_select` | string | `themes/2026` | Currently active theme |
 | `themes_choices` | list | See below | Available themes list |
 
-Default available themes:
+Default available themes (`2023` and `2024` are frozen in maintenance mode for compatibility and security fixes only; assets support isolated `/themes/<name>/assets/*` paths with `/assets/*` retained for legacy theme compatibility):
 ```json
 [
   {
@@ -95,6 +96,12 @@ Default available themes:
   {
     "name": "2024",
     "key": "themes/2024",
+    "author": "Lan",
+    "version": "1.0"
+  },
+  {
+    "name": "2026",
+    "key": "themes/2026",
     "author": "Lan",
     "version": "1.0"
   }

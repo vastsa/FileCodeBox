@@ -63,6 +63,33 @@ async def setup_submit(request: Request):
         return APIResponse(detail={"ok": True, "admin": "/#/admin"})
     return setup_response(build_setup_success_page())
 
+def resolve_named_theme_root(theme_name: str) -> Path:
+    if not theme_name or theme_name.startswith(("/", "\\")):
+        raise HTTPException(status_code=404, detail="资源不存在")
+    themes_root = (BASE_DIR / "themes").resolve()
+    theme_root = (themes_root / theme_name).resolve()
+    try:
+        theme_root.relative_to(themes_root)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="资源不存在")
+    if theme_root == themes_root or not theme_root.is_dir():
+        raise HTTPException(status_code=404, detail="资源不存在")
+    return theme_root
+
+
+def resolve_named_theme_file(theme_name: str, *parts: str) -> Path:
+    theme_root = resolve_named_theme_root(theme_name)
+    file_path = theme_root.joinpath(*parts).resolve()
+    # 防止通过 /themes/{name}/assets/../ 读取主题目录外的文件。
+    try:
+        file_path.relative_to(theme_root)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="资源不存在")
+    if not file_path.is_file():
+        raise HTTPException(status_code=404, detail="资源不存在")
+    return file_path
+
+
 def resolve_theme_root():
     themes_root = (BASE_DIR / "themes").resolve()
     theme_root = (BASE_DIR / str(settings.themes_select)).resolve()
@@ -134,11 +161,38 @@ def _render_index_html(
     )
 
 
+@router.get("/themes/{theme_name}/assets/{asset_path:path}", include_in_schema=False)
+async def named_theme_asset(theme_name: str, asset_path: str):
+    return FileResponse(
+        resolve_named_theme_file(theme_name, "assets", asset_path),
+        headers={"Cache-Control": _asset_cache_control(asset_path)},
+    )
+
+
 @router.get("/assets/{asset_path:path}", include_in_schema=False)
 async def theme_asset(asset_path: str):
     return FileResponse(
         resolve_theme_file("assets", asset_path),
         headers={"Cache-Control": _asset_cache_control(asset_path)},
+    )
+
+
+_NO_SPA_FALLBACK_PREFIXES = (
+    "/assets/",
+    "/themes/",
+    "/api/",
+    "/admin/",
+    "/share/",
+    "/chunk/",
+    "/presign/",
+    "/mcp/",
+)
+
+
+def _is_non_spa_path(path: str) -> bool:
+    return any(
+        path == prefix.rstrip("/") or path.startswith(prefix)
+        for prefix in _NO_SPA_FALLBACK_PREFIXES
     )
 
 
@@ -148,14 +202,17 @@ async def not_found_handler(request, exc=None):
     Starlette 的 status-code handler 优先于 HTTPException 类 handler，
     直接注册 index 会让全应用所有 HTTPException(404) 变成 200 HTML 页
     （负路径测试抓到的存量 bug）。浏览器（Accept 含 text/html）仍拿到
-    主题首页做 SPA 兜底；API 客户端拿到 JSON 404。
+    主题首页做 SPA 兜底；静态资源、API 前缀及 API 客户端拿到 JSON 404。
     """
     json_404 = JSONResponse(
         status_code=404,
         content={"code": 404, "message": "Not Found", "detail": "资源不存在"},
     )
-    if request is not None and request.method in {"GET", "HEAD"} and "text/html" in (
-        request.headers.get("accept", "")
+    if (
+        request is not None
+        and request.method in {"GET", "HEAD"}
+        and "text/html" in (request.headers.get("accept", ""))
+        and not _is_non_spa_path(request.url.path)
     ):
         try:
             return await index(request, exc)

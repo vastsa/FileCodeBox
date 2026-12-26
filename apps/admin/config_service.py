@@ -56,6 +56,7 @@ class ConfigService:
             if theme["key"] not in known:
                 choices.append(theme)
         config["themes_choices"] = choices
+        config["server_workers"] = 1
         config["admin_token"] = ""
         for key in INTERNAL_CONFIG_KEYS:
             config.pop(key, None)
@@ -96,6 +97,12 @@ class ConfigService:
                     update_data[key] = float(value)
             except (TypeError, ValueError, OverflowError):
                 raise HTTPException(status_code=400, detail=f"{key} 配置值格式错误")
+
+        if "server_workers" in update_data and update_data["server_workers"] != 1:
+            raise HTTPException(
+                status_code=400,
+                detail="当前架构仅支持单 worker 模式（server_workers 固定为 1）",
+            )
 
         session_expire = update_data.get("admin_session_expire")
         if session_expire is not None and (

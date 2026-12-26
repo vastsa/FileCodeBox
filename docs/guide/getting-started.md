@@ -45,7 +45,6 @@ services:
       - "12345:12345"
     environment:
       - APP_ENV=production
-      - WORKERS=1
       - LOG_LEVEL=warning
       - ACCESS_LOG=false
     logging:
@@ -64,14 +63,13 @@ volumes:
 |------|--------|------|
 | `HOST` | `0.0.0.0` | 服务监听地址 |
 | `PORT` | `12345` | 服务端口 |
-| `WORKERS` | `1` | 工作进程数；SQLite 部署建议保持单进程 |
 | `APP_ENV` | `production`（Docker） | 运行环境；生产环境默认关闭 HTTP 访问日志 |
 | `LOG_LEVEL` | `warning`（Docker） | 日志级别：debug/info/warning/error |
 | `ACCESS_LOG` | `false`（生产环境） | 是否启用 HTTP 访问日志；调试请求时可设为 `true` |
 | `TIMEOUT_KEEP_ALIVE` | `5` | HTTP Keep-Alive 空闲超时（秒）；前置反向代理后可调大以减少重复握手 |
 | `MALLOC_TRIM_THRESHOLD_` | `65536` | glibc 归还空闲堆的阈值（字节）；降低大文件请求后的常驻内存（仅 glibc 镜像生效） |
 
-生产环境默认只输出 warning、error 等关键日志，并限制 Docker 日志最多保留 3 个 10 MB 文件。
+生产环境默认只输出 warning、error 等关键日志，并限制 Docker 日志最多保留 3 个 10 MB 文件。服务明确运行在**单 worker 异步模式**（`workers=1`，适配 SQLite WAL、进程内限流与内置清理任务）。
 
 #### 自定义配置示例
 
@@ -79,7 +77,6 @@ volumes:
 docker run -d --restart=always \
   -p 12345:12345 \
   -v fcb-data:/app/data \
-  -e WORKERS=1 \
   -e APP_ENV=production \
   -e LOG_LEVEL=warning \
   --name filecodebox \

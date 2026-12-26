@@ -24,7 +24,7 @@ FileCodeBox 支持两种配置方式：
 | `keywords` | string | `FileCodeBox, 文件快递柜...` | 站点关键词，用于 SEO |
 | `server_host` | string | `0.0.0.0` | 服务监听地址 |
 | `server_port` | int | `12345` | 服务监听端口 |
-| `server_workers` | int | `1` | 工作进程数；SQLite 部署建议保持单进程 |
+| `server_workers` | int | `1` | 固定为 `1`（当前架构明确为单 worker 异步模式，提交其他值将返回 400） |
 
 ### 通知设置
 
@@ -32,6 +32,7 @@ FileCodeBox 支持两种配置方式：
 |--------|------|--------|------|
 | `notify_title` | string | `系统通知` | 通知标题 |
 | `notify_content` | string | 欢迎信息 | 通知内容，支持 HTML |
+| `footer_content` | string | `""` | 页脚 HTML；留空时 2026 主题默认显示官方仓库链接 |
 | `page_explain` | string | 法律声明 | 页面底部说明文字 |
 | `robots_text` | string | `User-agent: *\nDisallow: /` | robots.txt 内容 |
 
@@ -79,10 +80,10 @@ FileCodeBox 支持两种配置方式：
 
 | 配置项 | 类型 | 默认值 | 说明 |
 |--------|------|--------|------|
-| `themes_select` | string | `themes/2024` | 当前使用的主题 |
+| `themes_select` | string | `themes/2026` | 当前使用的主题 |
 | `themes_choices` | list | 见下方 | 可用主题列表 |
 
-默认可用主题：
+默认可用主题（`2023`、`2024` 已冻结为维护模式，仅修兼容与安全问题；静态资源支持 `/themes/<name>/assets/*` 隔离路径，同时保留 `/assets/*` 兼容旧主题）：
 ```json
 [
   {
@@ -94,6 +95,12 @@ FileCodeBox 支持两种配置方式：
   {
     "name": "2024",
     "key": "themes/2024",
+    "author": "Lan",
+    "version": "1.0"
+  },
+  {
+    "name": "2026",
+    "key": "themes/2026",
     "author": "Lan",
     "version": "1.0"
   }

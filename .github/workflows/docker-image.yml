@@ -67,16 +67,23 @@ jobs:
           echo "value=$revision" >> "$GITHUB_OUTPUT"
           echo "short=${revision::12}" >> "$GITHUB_OUTPUT"
 
-      - name: Resolve latest frontend revisions
+      - name: Resolve pinned frontend revisions
         id: frontend-revisions
         shell: bash
         run: |
-          frontend_2026_ref="$(git ls-remote https://github.com/vastsa/FileCodeBoxNext.git HEAD | cut -f1)"
-          frontend_2024_ref="$(git ls-remote https://github.com/vastsa/FileCodeBoxFronted.git HEAD | cut -f1)"
-          frontend_2023_ref="$(git ls-remote https://github.com/vastsa/FileCodeBoxFronted2023.git HEAD | cut -f1)"
-          test -n "$frontend_2026_ref"
-          test -n "$frontend_2024_ref"
-          test -n "$frontend_2023_ref"
+          read_pin() {
+            local name="$1"
+            local val
+            val="$(sed -nE "s/^ARG ${name}=([0-9a-f]{40})\$/\\1/p" Dockerfile | head -n 1)"
+            if [[ -z "$val" ]]; then
+              echo "Missing or invalid pinned 40-char SHA for ${name} in Dockerfile" >&2
+              exit 1
+            fi
+            printf '%s' "$val"
+          }
+          frontend_2026_ref="$(read_pin FRONTEND_2026_REF)"
+          frontend_2024_ref="$(read_pin FRONTEND_2024_REF)"
+          frontend_2023_ref="$(read_pin FRONTEND_2023_REF)"
           echo "frontend_2026=$frontend_2026_ref" >> "$GITHUB_OUTPUT"
           echo "frontend_2024=$frontend_2024_ref" >> "$GITHUB_OUTPUT"
           echo "frontend_2023=$frontend_2023_ref" >> "$GITHUB_OUTPUT"

@@ -60,8 +60,7 @@ class SystemFileStorage(FileStorageInterface):
 
     async def delete_file(self, file_code: StoredFile):
         save_path = self._resolve_safe_path(file_code.get_file_path())
-        if save_path.exists():
-            save_path.unlink()
+        await asyncio.to_thread(save_path.unlink, missing_ok=True)
 
     async def get_file_url(self, file_code: StoredFile):
         return await get_file_url(file_code.code)
@@ -153,15 +152,18 @@ class SystemFileStorage(FileStorageInterface):
         chunk_dir = self._resolve_safe_path(
             str(Path(save_path).parent / "chunks" / upload_id)
         )
-        if chunk_dir.exists():
-            await asyncio.to_thread(shutil.rmtree, chunk_dir)
-        # 清理父级 chunks 目录（如果为空）
-        chunks_parent = chunk_dir.parent
-        if chunks_parent.exists() and not any(chunks_parent.iterdir()):
-            try:
-                chunks_parent.rmdir()
-            except Exception as e:
-                logger.warning(f"清理 chunks 父目录失败: {e}")
+
+        def _remove() -> None:
+            if chunk_dir.exists():
+                shutil.rmtree(chunk_dir)
+            chunks_parent = chunk_dir.parent
+            if chunks_parent.exists() and not any(chunks_parent.iterdir()):
+                try:
+                    chunks_parent.rmdir()
+                except Exception as e:
+                    logger.warning(f"清理 chunks 父目录失败: {e}")
+
+        await asyncio.to_thread(_remove)
 
     async def file_exists(self, save_path: str) -> bool:
         """

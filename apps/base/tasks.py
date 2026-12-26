@@ -24,16 +24,35 @@ from apps.base.services import stored_file_of
 from apps.base.local_share import should_skip_storage_delete
 from core.utils import get_now
 
+def _prune_empty_dirs(base_dir: str) -> None:
+    if not os.path.isdir(base_dir):
+        return
+    base_real = os.path.realpath(base_dir)
+    for root, dirs, files in os.walk(base_dir, topdown=False):
+        if os.path.realpath(root) == base_real:
+            continue
+        if not dirs and not files:
+            try:
+                os.rmdir(root)
+            except OSError:
+                continue
+        else:
+            # topdown=False already attempted children; re-check in case empty subdirs were removed
+            try:
+                if not os.listdir(root):
+                    os.rmdir(root)
+            except OSError:
+                continue
+
+
 async def delete_expire_files():
     while True:
         try:
             await refresh_settings()
             file_storage: FileStorageInterface = storages[settings.file_storage]()
-            # 遍历 share目录下的所有文件夹，删除空的文件夹，并判断父目录是否为空，如果为空也删除
+            # 遍历 share目录下的所有文件夹，自底向上删除空目录（放入线程池避免阻塞事件循环）
             if settings.file_storage == "local":
-                for root, dirs, files in os.walk(f"{data_root}/share/data"):
-                    if not dirs and not files:
-                        os.rmdir(root)
+                await asyncio.to_thread(_prune_empty_dirs, f"{data_root}/share/data")
             await ip_limit["error"].remove_expired_ip()
             await ip_limit["metadata"].remove_expired_ip()
             await ip_limit["upload"].remove_expired_ip()

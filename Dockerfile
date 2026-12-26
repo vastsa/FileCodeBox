@@ -1,5 +1,10 @@
+# Frontend theme revisions (single source of truth; CI reads these exact pins).
+# 2026 is the active default theme; 2024 and 2023 are frozen (maintenance-only).
+ARG FRONTEND_2026_REF=249db008b86ed295a6b3dd47a5dc1e2e7517fc3d
+ARG FRONTEND_2024_REF=6dfc4aab9357f61c8ad8d02635d209dccc31bc03
+ARG FRONTEND_2023_REF=81ec1cb2b525d805064dafcdedc544ba1286e29b
+
 # 2026 uses pnpm 11; keep the legacy builders on their own toolchains.
-ARG FRONTEND_2026_REF=5eb33a1506b604d8ee414bad92d32c44d50f5a92
 FROM --platform=$BUILDPLATFORM node:24-alpine AS locker-builder
 ARG FRONTEND_2026_REF
 RUN apk add --no-cache git && npm install --global pnpm@11.18.0
@@ -7,14 +12,14 @@ WORKDIR /build/fronted-2026
 RUN git init && git remote add origin https://github.com/vastsa/FileCodeBoxNext.git && \
     git fetch --depth 1 origin "${FRONTEND_2026_REF}" && \
     git checkout --detach FETCH_HEAD && \
-    pnpm install --frozen-lockfile && pnpm run build
+    pnpm install --frozen-lockfile && VITE_BASE=/themes/2026/ pnpm run build
 
 # 第一阶段：构建前端主题
 # 前端产物与 CPU 架构无关，使用原生构建平台避免在 QEMU 中运行 Node/pnpm。
 FROM --platform=$BUILDPLATFORM node:24-alpine AS frontend-builder
 
-ARG FRONTEND_2024_REF=main
-ARG FRONTEND_2023_REF=main
+ARG FRONTEND_2024_REF
+ARG FRONTEND_2023_REF
 
 RUN apk add --no-cache git python3 make g++
 
@@ -44,8 +49,8 @@ FROM python:3.12-slim-bookworm
 ARG APP_VERSION
 ARG VCS_REF=unknown
 ARG FRONTEND_2026_REF
-ARG FRONTEND_2024_REF=main
-ARG FRONTEND_2023_REF=main
+ARG FRONTEND_2024_REF
+ARG FRONTEND_2023_REF
 LABEL author="Lan"
 LABEL email="xzu@live.com"
 LABEL org.opencontainers.image.version="${APP_VERSION}"
@@ -82,7 +87,6 @@ RUN apt-get update \
 # 环境变量配置
 ENV HOST="0.0.0.0" \
     PORT=12345 \
-    WORKERS=1 \
     APP_ENV="production" \
     LOG_LEVEL="warning" \
     ACCESS_LOG="false" \
@@ -93,7 +97,8 @@ ENV HOST="0.0.0.0" \
 EXPOSE 12345
 
 # 生产环境启动命令
+# 架构明确为单 worker 异步模式（进程内限流、SQLite 单连接、内置清理任务均按单进程设计）。
 # FORWARDED_ALLOW_IPS 默认为空：仅信任直连 IP，避免任意客户端伪造 X-Forwarded-*。
 # 若前面有反向代理，请显式设置为代理网段，例如 "10.0.0.0/8,172.16.0.0/12"。
 # 容器以 root 运行：兼容存量 root 属主的数据卷，以及 NAS/只读 bind mount。
-CMD ["sh", "-c", "access_log_arg=--no-access-log; if [ \"${APP_ENV:-development}\" != \"production\" ] || [ \"${ACCESS_LOG:-false}\" = \"true\" ]; then access_log_arg=--access-log; fi; exec uvicorn main:app --host \"$HOST\" --port \"$PORT\" --workers \"$WORKERS\" --log-level \"$LOG_LEVEL\" \"$access_log_arg\" --timeout-keep-alive \"${TIMEOUT_KEEP_ALIVE:-5}\" --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS:-}\""]
+CMD ["sh", "-c", "access_log_arg=--no-access-log; if [ \"${APP_ENV:-development}\" != \"production\" ] || [ \"${ACCESS_LOG:-false}\" = \"true\" ]; then access_log_arg=--access-log; fi; exec uvicorn main:app --host \"$HOST\" --port \"$PORT\" --workers 1 --log-level \"$LOG_LEVEL\" \"$access_log_arg\" --timeout-keep-alive \"${TIMEOUT_KEEP_ALIVE:-5}\" --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS:-}\""]

@@ -23,9 +23,11 @@ A lightweight, modern, self-hosted file sharing service. No account required—u
 
 ## Default 2026 theme (master branch)
 
-New installations use **2026**, with pickup and sending on one page and support for dark mode. Upgrades keep the saved theme. To switch, set the theme directory to `themes/2026` in the admin panel. The image still includes 2023 and 2024.
+New installations use **2026**, with pickup and sending on one page and support for dark mode. Upgrades keep the saved theme. To switch, set the theme directory to `themes/2026` in the admin panel. The image still bundles **2023** and **2024**, which are now frozen in maintenance mode (compatibility and security fixes only); all new features land in **2026** (`FileCodeBoxNext`).
 
-Edit text or links under **Admin → Settings → Site → Footer**. Clear the field to restore the [FileCodeBox repository](https://github.com/vastsa/FileCodeBox) link. For source installs, clone [FileCodeBoxNext](https://github.com/vastsa/FileCodeBoxNext) alongside the backend and run `pnpm install --frozen-lockfile` and `pnpm build:theme` in the frontend directory.
+Edit text or links under **Admin → Settings → Site → Footer**. Clear the field to restore the [FileCodeBox repository](https://github.com/vastsa/FileCodeBox) link. Theme assets support isolated paths (`/themes/<name>/assets/*`, with `/assets/*` retained for legacy theme compatibility). For source installs, clone [FileCodeBoxNext](https://github.com/vastsa/FileCodeBoxNext) alongside the backend and run `pnpm install --frozen-lockfile` and `pnpm build:theme` in the frontend directory.
+
+> **Deployment note**: FileCodeBox is explicitly designed as a **single-worker async service** (`server_workers` is fixed to `1`, matching SQLite WAL, in-process rate limiting, and built-in cleanup tasks). Multi-replica deployments require an external database and shared rate-limit store.
 
 ## Start with one command
 
