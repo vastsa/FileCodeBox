@@ -12,7 +12,7 @@ from core.security import (
     prepare_security_config,
     validate_admin_password,
 )
-from core.settings import DEFAULT_CONFIG, settings
+from core.settings import SERVER_CONFIG, settings, validate_config_patch
 from core.utils import hash_password
 
 
@@ -38,7 +38,7 @@ SETUP_CONFIG_FIELDS = {
 
 
 async def ensure_settings_row() -> None:
-    initial_security = await asyncio.to_thread(prepare_security_config, DEFAULT_CONFIG)
+    initial_security = await asyncio.to_thread(prepare_security_config, {"admin_token": ""})
     _, created = await KeyValue.get_or_create(
         key="settings", defaults={"value": initial_security.config}
     )
@@ -54,7 +54,7 @@ async def ensure_security_settings() -> None:
         if not config_record:
             return
 
-        current_config = {**DEFAULT_CONFIG, **(config_record.value or {})}
+        current_config = config_record.value or {}
         security_config = await asyncio.to_thread(prepare_security_config, current_config)
         if not security_config.changed:
             return
@@ -100,7 +100,8 @@ async def refresh_settings(force: bool = False) -> None:
     if not force and _time.monotonic() < _config_cached_until:
         return
     config_record = await KeyValue.filter(key="settings").first()
-    settings.user_config = config_record.value if config_record and config_record.value else {}
+    stored = config_record.value if config_record and config_record.value else {}
+    settings.user_config = {**stored, **SERVER_CONFIG}
     unknown = settings.unknown_keys(settings.user_config)
     if unknown:
         logger.warning("配置中存在未登记的键（将被忽略其类型语义，仅透传）: %s", unknown)
@@ -112,20 +113,6 @@ def is_runtime_initialized() -> bool:
     return is_config_initialized(dict(settings.items()))
 
 
-def validate_upload_limits(options: dict) -> None:
-    # 0 是旧站点的默认保留时长，取件逻辑将其解释为 7 天。
-    for key, minimum in (("upload_size", 1), ("max_save_seconds", 0)):
-        if key not in options:
-            continue
-        try:
-            value = int(str(options[key]))
-        except ValueError:
-            raise ValueError(f"{key} 必须是整数")
-        if value < minimum:
-            raise ValueError(f"{key} 不能小于 {minimum}")
-        options[key] = value
-
-
 async def initialize_system(
     admin_password: str,
     site_name: str | None = None,
@@ -133,14 +120,11 @@ async def initialize_system(
 ) -> None:
     password = validate_admin_password(admin_password)
     options = {k: v for k, v in (setup_options or {}).items() if k in SETUP_CONFIG_FIELDS}
-    validate_upload_limits(options)
+    options = validate_config_patch(options)
 
     async with keyvalue_write_lock, db_startup_lock():
         config_record = await KeyValue.filter(key="settings").first()
-        current_config = {
-            **DEFAULT_CONFIG,
-            **(config_record.value if config_record and config_record.value else {}),
-        }
+        current_config = config_record.value if config_record and config_record.value else {}
         if is_config_initialized(current_config):
             raise ValueError("系统已经初始化，请直接登录后台")
 

@@ -4,13 +4,11 @@ FileCodeBox provides rich configuration options. Prefer the admin panel; directl
 
 ## Configuration Methods
 
-FileCodeBox supports two configuration methods:
+- **Site settings**: Use `/#/admin`. Saves update only the submitted fields. Existing values are preserved and missing fields use the system defaults.
+- **Startup settings**: For `python main.py` or Docker, set `HOST` and `PORT` in the environment and restart the service. For Uvicorn, use `--host` and `--port`. These settings are read-only in the admin panel.
 
-1. **Admin Panel Configuration** (Recommended): Access `/#/admin` to enter the admin panel and modify settings on the settings page
-2. **Database Configuration**: Configuration is stored in the `data/filecodebox.db` database
-
-::: tip Note
-On first startup, the system uses default configuration from `core/settings.py`. Modified configurations are saved to the database.
+::: tip Storage credentials
+Saved passwords, secret keys and session tokens are never displayed. Leave a field blank to keep its value, enter a replacement, or select clear and save to remove it. Protect your database and its backups.
 :::
 
 ## Basic Settings

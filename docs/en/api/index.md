@@ -363,7 +363,9 @@ Get system configuration.
 
 **PATCH** `/admin/config/update`
 
-Update system configuration.
+Send only changed fields. On success, `detail` contains the same redacted settings as GET. `server_host`, `server_port` and `server_workers` are read-only startup settings.
+
+`s3_secret_access_key`, `aws_session_token`, `webdav_password` and `onedrive_password` return empty strings. Check `has_<field>` for the saved state. Omit a field or send an empty string to keep it, or send a non-empty replacement. To clear it, send only the corresponding boolean flag, e.g. `{"clear_webdav_password": true}`, without a replacement.
 
 ### Webhooks, Parcels & Collect Moderation
 

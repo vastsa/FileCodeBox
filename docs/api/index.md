@@ -363,7 +363,9 @@ curl -L "http://localhost:12345/share/select/?code=abc123" -o downloaded_file
 
 **PATCH** `/admin/config/update`
 
-更新系统配置信息。
+只提交变更字段。成功时 `detail` 返回与读取接口一致的脱敏配置。`server_host`、`server_port` 和 `server_workers` 为只读启动参数。
+
+`s3_secret_access_key`、`aws_session_token`、`webdav_password`、`onedrive_password` 读取时为空串，`has_<字段名>` 表示是否已设置。省略或传空串保留原值，非空串替换。清除时只传对应的布尔标记，例如 `{"clear_webdav_password": true}`，不要同时传入新密码。
 
 ### Webhook 测试与包裹 / 收件箱管理
 

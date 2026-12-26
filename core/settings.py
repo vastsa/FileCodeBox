@@ -1,9 +1,8 @@
-from typing import Any
-# @Time    : 2023/8/15 09:51
-# @Author  : Lan
-# @File    : settings.py
-# @Software: PyCharm
+import os
 from pathlib import Path
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, Field, ValidationError
 
 ADMIN_SESSION_EXPIRE_DEFAULT = 30 * 24 * 60 * 60
 ADMIN_SESSION_EXPIRE_MIN = 24 * 60 * 60
@@ -15,66 +14,103 @@ data_root = BASE_DIR / "data"
 if not data_root.exists():
     data_root.mkdir(parents=True, exist_ok=True)
 
-DEFAULT_CONFIG: dict[str, Any] = {
-    "file_storage": "local",
-    "storage_path": "",
-    "storage_limit": 0,
-    "name": "文件快递柜 - FileCodeBox",
-    "description": "开箱即用的文件快传系统",
-    "notify_title": "系统通知",
-    "notify_content": '欢迎使用 FileCodeBox，本程序开源于 <a href="https://github.com/vastsa/FileCodeBox" target="_blank">Github</a> ，欢迎Star和Fork。',
-    "footer_content": "",  # 留空时 2026 主题显示官方仓库链接。
-    "page_explain": "请勿上传或分享违法内容。根据《中华人民共和国网络安全法》、《中华人民共和国刑法》、《中华人民共和国治安管理处罚法》等相关规定。 传播或存储违法、违规内容，会受到相关处罚，严重者将承担刑事责任。本站坚决配合相关部门，确保网络内容的安全，和谐，打造绿色网络环境。",
-    "keywords": "FileCodeBox, 文件快递柜, 口令传送箱, 匿名口令分享文本, 文件",
-    "s3_access_key_id": "",
-    "s3_secret_access_key": "",
-    "s3_bucket_name": "",
-    "s3_endpoint_url": "",
-    "s3_region_name": "auto",
-    "s3_signature_version": "s3v2",
-    "s3_hostname": "",
-    "s3_addressing_style": "auto",
-    "s3_proxy": 0,
-    "max_save_seconds": 0,
-    "aws_session_token": "",
-    "onedrive_domain": "",
-    "onedrive_client_id": "",
-    "onedrive_username": "",
-    "onedrive_password": "",
-    "onedrive_root_path": "filebox_storage",
-    "onedrive_proxy": 0,
-    "webdav_root_path": "filebox_storage",
-    "webdav_proxy": 0,
-    "admin_token": "",
-    "jwt_secret": "",
-    "admin_session_expire": ADMIN_SESSION_EXPIRE_DEFAULT,
-    "open_upload": 1,
-    "mcp_require_token": 0,
-    "mcp_allow_pickup": 1,
-    "webhook_enabled": 0,
-    "webhook_url": "",
-    "webhook_format": "auto",
-    "webhook_events": ["share.created", "share.picked"],
-    "webhook_secret": "",
-    "webhook_allow_private": 0,
-    "p2p_enabled": 1,
-    "p2p_ice_servers": [
+
+Flag = Annotated[int, Field(ge=0, le=1)]
+Count = Annotated[int, Field(ge=1, le=2**31 - 1)]
+Expiry = Literal["day", "hour", "minute", "forever", "count"]
+
+
+class ServerConfig(BaseModel):
+    server_host: str = Field(default="0.0.0.0", min_length=1)
+    server_port: int = Field(default=12345, ge=1, le=65535)
+    server_workers: int = 1
+
+
+class StorageConfig(BaseModel):
+    file_storage: str = "local"
+    storage_path: str = ""
+    storage_limit: int = Field(default=0, ge=0, le=2**53 - 1)
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = ""
+    s3_bucket_name: str = ""
+    s3_endpoint_url: str = ""
+    s3_region_name: str = "auto"
+    s3_signature_version: Literal["s3v2", "s3v4"] = "s3v2"
+    s3_hostname: str = ""
+    s3_addressing_style: Literal["auto", "path", "virtual"] = "auto"
+    s3_proxy: Flag = 0
+    aws_session_token: str = ""
+    onedrive_domain: str = ""
+    onedrive_client_id: str = ""
+    onedrive_username: str = ""
+    onedrive_password: str = ""
+    onedrive_root_path: str = "filebox_storage"
+    onedrive_proxy: Flag = 0
+    webdav_root_path: str = "filebox_storage"
+    webdav_proxy: Flag = 0
+    webdav_url: str = ""
+    webdav_password: str = ""
+    webdav_username: str = ""
+    opendal_scheme: str = "s3"
+
+
+class SecurityConfig(BaseModel):
+    admin_token: str = ""
+    jwt_secret: str = ""
+    admin_session_expire: int = Field(
+        default=ADMIN_SESSION_EXPIRE_DEFAULT, ge=ADMIN_SESSION_EXPIRE_MIN,
+        le=ADMIN_SESSION_EXPIRE_MAX, multiple_of=ADMIN_SESSION_EXPIRE_MIN,
+    )
+    error_minute: Count = 1
+    error_count: Count = 10
+    login_count: Count = 5
+    login_minute: Count = 15
+    show_admin_addr: Flag = 0
+    trusted_proxies: list[str] = []
+
+
+class SharingConfig(BaseModel):
+    open_upload: Flag = 1
+    upload_size: int = Field(default=1024 * 1024 * 10, ge=1, le=2**53 - 1)
+    allowed_file_types: list[str] = ["*"]
+    expire_style: list[Expiry] = Field(default=["day", "hour", "minute", "forever", "count"], min_length=1)
+    code_generate_type: Literal["number", "secret"] = "secret"
+    upload_minute: Count = 1
+    upload_count: Count = 10
+    enable_chunk: Flag = 0
+    chunk_expire_hours: Count = 24
+    max_save_seconds: int = Field(default=0, ge=0)
+
+
+class IntegrationConfig(BaseModel):
+    mcp_require_token: Flag = 0
+    mcp_allow_pickup: Flag = 1
+    webhook_enabled: Flag = 0
+    webhook_url: str = ""
+    webhook_format: str = "auto"
+    webhook_events: list[str] = ["share.created", "share.picked"]
+    webhook_secret: str = ""
+    webhook_allow_private: Flag = 0
+    p2p_enabled: Flag = 1
+    p2p_ice_servers: list[str] = [
         "stun:stun.l.google.com:19302",
         "stun:stun.cloudflare.com:3478",
-    ],
-    "upload_size": 1024 * 1024 * 10,
-    "allowed_file_types": ["*"],
-    "expire_style": ["day", "hour", "minute", "forever", "count"],
-    "code_generate_type": "secret",
-    "upload_minute": 1,
-    "enable_chunk": 0,
-    "webdav_url": "",
-    "webdav_password": "",
-    "webdav_username": "",
-    "opacity": 0.9,
-    "background": "",
-    "upload_count": 10,
-    "themes_choices": [
+    ]
+
+
+class SiteConfig(BaseModel):
+    name: str = "文件快递柜 - FileCodeBox"
+    description: str = "开箱即用的文件快传系统"
+    notify_title: str = "系统通知"
+    notify_content: str = '欢迎使用 FileCodeBox，本程序开源于 <a href="https://github.com/vastsa/FileCodeBox" target="_blank">Github</a> ，欢迎Star和Fork。'
+    footer_content: str = ""
+    page_explain: str = "请勿上传或分享违法内容。根据《中华人民共和国网络安全法》、《中华人民共和国刑法》、《中华人民共和国治安管理处罚法》等相关规定。 传播或存储违法、违规内容，会受到相关处罚，严重者将承担刑事责任。本站坚决配合相关部门，确保网络内容的安全，和谐，打造绿色网络环境。"
+    keywords: str = "FileCodeBox, 文件快递柜, 口令传送箱, 匿名口令分享文本, 文件"
+    robots_text: str = "User-agent: *\nDisallow: /"
+    opacity: float = Field(default=0.9, ge=0, le=1, allow_inf_nan=False)
+    background: str = ""
+    themes_select: str = "themes/2026"
+    themes_choices: list[dict[str, str]] = [
         {
             "name": "2023",
             "key": "themes/2023",
@@ -93,21 +129,27 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "author": "Lan",
             "version": "1.0",
         },
-    ],
-    "themes_select": "themes/2026",
-    "error_minute": 1,
-    "error_count": 10,
-    "login_count": 5,
-    "login_minute": 15,
-    "server_workers": 1,
-    "server_host": "0.0.0.0",
-    "server_port": 12345,
-    "show_admin_addr": 0,
-    "robots_text": "User-agent: *\nDisallow: /",
-    "trusted_proxies": [],
-    "chunk_expire_hours": 24,
-    "opendal_scheme": "s3",
-}
+    ]
+
+
+class SystemConfig(SiteConfig, SharingConfig, StorageConfig, SecurityConfig, IntegrationConfig, ServerConfig):
+    """按业务定义字段，持久化及接口保持扁平结构。"""
+
+
+DEFAULT_CONFIG = SystemConfig().model_dump()
+SERVER_CONFIG = ServerConfig.model_validate({
+    key: os.environ[env] for key, env in (("server_host", "HOST"), ("server_port", "PORT"))
+    if env in os.environ
+}).model_dump()
+
+
+def validate_config_patch(data: dict) -> dict:
+    try:
+        return SystemConfig.model_validate(data).model_dump(exclude_unset=True)
+    except ValidationError as exc:
+        # 不把 Pydantic 原始输入（可能包含凭据）放进 HTTP 错误响应。
+        error = exc.errors(include_input=False)[0]
+        raise ValueError(f"{error['loc'][0]} 配置值格式或范围错误") from None
 
 
 class Settings:

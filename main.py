@@ -36,7 +36,7 @@ from apps.base.mcp import router as mcp_router
 from core.database import db_startup_lock, init_db
 from core.errors import StorageError
 from core.logger import get_log_level_name, is_access_log_enabled, logger
-from core.settings import settings
+from core.settings import SERVER_CONFIG, settings
 from core.version import APP_VERSION
 from core.webhooks import shutdown_webhooks
 
@@ -161,8 +161,8 @@ if __name__ == "__main__":
     # connection, and in-process background cleanup tasks require workers=1.
     uvicorn.run(
         app="main:app",
-        host=settings.server_host,
-        port=settings.server_port,
+        host=SERVER_CONFIG["server_host"],
+        port=SERVER_CONFIG["server_port"],
         reload=False,
         workers=1,
         log_level=get_log_level_name(),

@@ -567,7 +567,7 @@ async def update_config(
     file_service: FileService = Depends(get_file_service),
 ):
     data.pop("themes_choices", None)
-    await config_service.update_config(data)
+    saved_config = await config_service.update_config(data)
     await file_service.record_admin_activity(
         action="config.update",
         target_type="config",
@@ -575,7 +575,7 @@ async def update_config(
         count=1,
         meta={"fields": sorted(data.keys())},
     )
-    return APIResponse()
+    return APIResponse(detail=saved_config)
 
 
 @admin_api.post("/webhook/test")
