@@ -1,10 +1,14 @@
 # FileCodeBox API 文档
 
-## API 版本: 2.5.6
+## API 版本: 2.10.2
 
 ## 目录
 - [认证](#认证)
 - [分享接口](#分享接口)
+- [CLI 终端快传](#cli-终端快传)
+- [多文件包裹](#多文件包裹)
+- [反向收件箱](#反向收件箱)
+- [P2P 信令](#p2p-信令)
 - [管理接口](#管理接口)
 
 ## 认证
@@ -207,6 +211,60 @@ curl -L "http://localhost:12345/share/select/?code=abc123" -o downloaded_file
 | key | string | 是 | 下载密钥 |
 | code | string | 是 | 文件分享码 |
 
+**参数补充（E2EE 与阅后即焚）**
+
+`POST /share/text/` 与 `POST /share/file/` 均额外支持可选表单字段：
+
+| 参数名 | 类型 | 默认值 | 描述 |
+|--------|------|--------|------|
+| `is_encrypted` | bool / int | `false` | 标记内容已由客户端完成 E2EE 加密 |
+| `enc_meta` | string (JSON) | `""` | 客户端加密元信息（算法、盐、分帧尺寸、原始 MIME/文件名等） |
+| `burn_after_view` | bool / int | `false` | 取件后立即从数据库与存储后端销毁 |
+
+## CLI 终端快传
+
+- **PUT** `/upload` / `/upload/{filename}`：直接流式上传请求体（支持 `curl -T`）
+- **POST** `/upload`：表单上传（兼容 `file` 字段或原始请求体）
+- **GET** `/raw/{code}`：直接返回文件流或纯文本正文
+
+可选请求头：`X-FCB-Expire-Style`（`day`/`hour`/`minute`/`count`/`forever`）、`X-FCB-Expire-Value`、`X-FCB-Filename`。  
+可选查询参数：`?format=code|url|raw|json`（控制上传返回格式）。
+
+## 多文件包裹
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/parcel/init` | 初始化包裹，返回 `parcel_id` 与管理凭据 `token` |
+| POST | `/parcel/{parcel_id}/item` | 上传单件（请求头 `X-Parcel-Token`） |
+| POST | `/parcel/{parcel_id}/complete` | 封箱并生成统一取件码（请求头 `X-Parcel-Token`） |
+| DELETE | `/parcel/{parcel_id}` | 取消并清理未封箱草稿（请求头 `X-Parcel-Token`） |
+| GET | `/parcel/{code}/item/{item_id}` | 下载包裹内单个文件 |
+| GET | `/parcel/{code}/zip` | 流式打包下载全部文件（`.zip`） |
+
+## 反向收件箱
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/collect/create` | 创建收件箱，返回公开 `drop_code` 与箱主 `manage_token` |
+| GET | `/collect/{drop_code}` | 查询收件箱公开信息（剩余份数、允许类型等） |
+| POST | `/collect/{drop_code}/submit` | 匿名投递文件或文本（写隔离） |
+| GET | `/collect/manage/info` | 箱主查询全部投递（请求头 `X-Collect-Token`） |
+| GET | `/collect/manage/item/{submission_id}` | 箱主下载单条投递（请求头 `X-Collect-Token`） |
+| GET | `/collect/manage/zip` | 箱主打包下载全部投递（`.zip`，请求头 `X-Collect-Token`） |
+| POST | `/collect/manage/toggle` | 箱主封箱 / 重开（请求头 `X-Collect-Token`） |
+| DELETE | `/collect/manage` | 箱主销毁收件箱及全部文件（请求头 `X-Collect-Token`） |
+
+## P2P 信令
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/p2p/room` | 发送端创建 P2P 房间，返回取件码与 `X-P2P-Token` |
+| POST | `/p2p/room/{code}/join` | 接收端加入房间并获取信令令牌 |
+| GET | `/p2p/room/{code}/events` | SSE 事件流接收信令与状态（请求头 `X-P2P-Token`） |
+| POST | `/p2p/room/{code}/signal` | 发送 SDP offer/answer 或 ICE candidate（请求头 `X-P2P-Token`） |
+| POST | `/p2p/room/{code}/fallback` | 发送端通知已回退为快递柜取件（请求头 `X-P2P-Token`） |
+| DELETE | `/p2p/room/{code}` | 关闭并销毁房间（请求头 `X-P2P-Token`） |
+
 ## 管理接口
 
 ### 管理员登录
@@ -306,6 +364,17 @@ curl -L "http://localhost:12345/share/select/?code=abc123" -o downloaded_file
 **PATCH** `/admin/config/update`
 
 更新系统配置信息。
+
+### Webhook 测试与包裹 / 收件箱管理
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/admin/webhook/test` | 使用当前表单或已保存配置发送测试 Webhook |
+| GET | `/admin/parcel/list` | 分页列出多文件包裹 |
+| DELETE | `/admin/parcel/delete` | 删除指定包裹及其文件 |
+| GET | `/admin/collect/list` | 分页列出反向收件箱 |
+| POST | `/admin/collect/toggle` | 封箱 / 重开指定收件箱 |
+| DELETE | `/admin/collect/delete` | 删除指定收件箱及其全部投递 |
 
 ## 错误响应
 

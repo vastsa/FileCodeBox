@@ -157,6 +157,35 @@ FileCodeBox 支持两种配置方式：
 
 详细的存储配置请参考 [存储配置](/guide/storage)。
 
+## P2P 直传设置
+
+| 配置项 | 类型 | 默认值 | 说明 |
+|--------|------|--------|------|
+| `p2p_enabled` | int | `1` | 是否启用 WebRTC P2P 直传（`1`=启用，`0`=关闭） |
+| `p2p_ice_servers` | list | `[]` | STUN / TURN 服务器 URL 列表（如 `stun:stun.l.google.com:19302`） |
+
+## Webhook 通知设置
+
+| 配置项 | 类型 | 默认值 | 说明 |
+|--------|------|--------|------|
+| `webhook_enabled` | int | `0` | 是否启用 Webhook 通知 |
+| `webhook_url` | string | `""` | 回调地址（默认禁止内网与回环地址防 SSRF） |
+| `webhook_format` | string | `auto` | 消息格式：`auto`、`json`、`feishu`、`dingtalk`、`bark` |
+| `webhook_events` | list | 全部 3 项 | 订阅事件：`share.created`、`share.picked`、`collect.submitted` |
+| `webhook_secret` | string | `""` | 可选 HMAC-SHA256 签名密钥（写入请求头 `X-FCB-Signature`） |
+| `webhook_allow_private` | int | `0` | 是否允许推送到内网 / 本机地址（仅自建内网机器人时开启） |
+
+Webhook 仅推送取件码、文件名、大小等元数据，不包含文本正文或访问者 IP。后台「设置 → 通知」提供「发送测试」按钮用于在线联调。
+
+## MCP 2.0 设置
+
+| 配置项 | 类型 | 默认值 | 说明 |
+|--------|------|--------|------|
+| `mcp_require_token` | int | `0` | 是否强制 MCP 请求携带管理员 Bearer Token |
+| `mcp_allow_pickup` | int | `1` | 是否启用 `pickup_code` 取件工具 |
+
+详见 [MCP 2.0 接入](/guide/mcp)。
+
 ## 配置示例
 
 ### 示例 1：小型个人使用

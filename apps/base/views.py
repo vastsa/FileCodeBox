@@ -11,18 +11,24 @@ from typing import Optional, Tuple, Union
 from fastapi import APIRouter, Form, Request, UploadFile, File, Depends, HTTPException
 from pydantic import BaseModel, ValidationError
 from starlette import status
+from starlette.background import BackgroundTask
 from starlette.responses import JSONResponse, Response
 from tortoise.expressions import Case, F, Q, When
 
 from apps.base.auth import share_required_login
-from apps.base.models import FileCodes, UploadChunk, PresignUploadSession
+from apps.base.collect_views import _lookup_box_by_code, _public_box_info
+from apps.base.models import FileCodes, ParcelItems, Parcels, UploadChunk, PresignUploadSession
+from apps.base.p2p import _public_p2p_summary, p2p_manager
+from apps.base.parcel_views import _lookup_ready_parcel, build_parcel_select_payload
 from apps.base.quota import release_storage, reserve_storage
+from apps.base.local_share import is_local_ref, should_skip_storage_delete
 from apps.base.services import (
     PRESIGN_SESSION_EXPIRES,
     FileUploadService,
     get_stored_download,
     response_from_download,
     stored_file_of,
+    validate_enc_meta,
     validate_file_size,
 )
 from apps.base.upload_sessions import retire_presign, serialized_upload, upload_guard
@@ -41,10 +47,10 @@ from apps.base.utils import (
     validate_expire_style,
     validate_expiration,
 )
-from apps.base.local_share import is_local_ref
 from core.response import APIResponse
 from core.settings import settings
 from core.storage import storages, FileStorageInterface
+from core.webhooks import emit_webhook_event
 from core.utils import (
     chunk_byte_count,
     get_file_url as get_proxy_file_url,
@@ -68,15 +74,26 @@ async def share_text(
     text: str = Form(...),
     expire_value: int = Form(default=1, gt=0),
     expire_style: str = Form(default="day"),
+    is_encrypted: bool = Form(default=False),
+    enc_meta: Optional[str] = Form(default=None),
+    burn_after_view: bool = Form(default=False),
     ip: str = Depends(ip_limit["upload"]),
 ):
     validate_expire_style(expire_style)
     text_size = len(text.encode("utf-8"))
-    max_txt_size = 222 * 1024
+    max_txt_size = 320 * 1024 if is_encrypted else 222 * 1024
     if text_size > max_txt_size:
         raise HTTPException(status_code=403, detail="内容过多,建议采用文件形式")
 
-    code = await FileUploadService.create_text_share(text, expire_value, expire_style)
+    validated_meta = validate_enc_meta(enc_meta) if is_encrypted else None
+    code = await FileUploadService.create_text_share(
+        text,
+        expire_value,
+        expire_style,
+        is_encrypted=is_encrypted,
+        enc_meta=validated_meta,
+        burn_after_view=burn_after_view,
+    )
     ip_limit["upload"].add_ip(ip)
     return APIResponse(detail={"code": code})
 
@@ -85,17 +102,42 @@ async def share_text(
 async def share_file(
     expire_value: int = Form(default=1, gt=0),
     expire_style: str = Form(default="day"),
+    is_encrypted: bool = Form(default=False),
+    enc_meta: Optional[str] = Form(default=None),
+    burn_after_view: bool = Form(default=False),
     file: UploadFile = File(...),
     ip: str = Depends(ip_limit["upload"]),
 ):
     file_size = await validate_file_size(file, settings.upload_size)
-    await validate_upload_file(file)
+    validated_meta = validate_enc_meta(enc_meta) if is_encrypted else None
+    if not is_encrypted:
+        await validate_upload_file(file)
     validate_expire_style(expire_style)
     detail = await FileUploadService.create_file_share(
-        file, size=file_size, expire_value=expire_value, expire_style=expire_style
+        file,
+        size=file_size,
+        expire_value=expire_value,
+        expire_style=expire_style,
+        is_encrypted=is_encrypted,
+        enc_meta=validated_meta,
+        burn_after_view=burn_after_view,
     )
     ip_limit["upload"].add_ip(ip)
     return APIResponse(detail=detail)
+
+
+async def _burn_file_code_record(
+    file_code: FileCodes, file_storage: FileStorageInterface
+) -> None:
+    try:
+        if file_code.text is None and not should_skip_storage_delete(file_code):
+            await file_storage.delete_file(stored_file_of(file_code))
+    except Exception:
+        logger.warning("阅后即焚物理文件删除失败 code=%s", file_code.code, exc_info=True)
+    try:
+        await file_code.delete()
+    except Exception:
+        logger.warning("阅后即焚记录删除失败 code=%s", file_code.code, exc_info=True)
 
 
 async def get_code_file_by_code(
@@ -132,6 +174,26 @@ async def consume_file_usage(file_code: FileCodes) -> bool:
     if not updated:
         return False
     await file_code.refresh_from_db()
+    is_text = file_code.text is not None
+    remaining_downloads = (
+        file_code.expired_count if file_code.expired_count > 0 else None
+    )
+    emit_webhook_event(
+        "share.picked",
+        {
+            "code": file_code.code,
+            "name": f"{file_code.prefix}{file_code.suffix}",
+            "kind": "text" if is_text else "file",
+            "size": file_code.size,
+            "used_count": file_code.used_count,
+            "remaining_downloads": remaining_downloads,
+            "expired_at": (
+                file_code.expired_at.isoformat()
+                if file_code.expired_at is not None
+                else None
+            ),
+        },
+    )
     return True
 
 
@@ -146,6 +208,9 @@ def build_file_metadata(file_code: FileCodes) -> dict:
         "size": file_code.size,
         "type": "text" if is_text else "file",
         "is_text": is_text,
+        "is_encrypted": bool(file_code.is_encrypted),
+        "enc_meta": file_code.enc_meta if file_code.is_encrypted else None,
+        "burn_after_view": bool(file_code.burn_after_view),
         "created_at": file_code.created_at,
         "expired_at": file_code.expired_at,
         "expired_count": file_code.expired_count,
@@ -160,8 +225,13 @@ async def build_select_detail(
     metadata = build_file_metadata(file_code)
     if file_code.text is not None:
         download_url = None
-    elif file_code.expired_count >= 0 or is_local_ref(file_code):
-        # 次数限制与 NAS 引用都必须走下载接口，避免直链绕过次数或打到错误存储。
+    elif (
+        file_code.expired_count >= 0
+        or is_local_ref(file_code)
+        or file_code.is_encrypted
+        or file_code.burn_after_view
+    ):
+        # 次数限制、NAS 引用、E2EE 与阅后即焚均须走代理下载，确保 no-store 与即时销毁。
         download_url = await get_proxy_file_url(file_code.code)
     else:
         download_url = await file_storage.get_file_url(stored_file_of(file_code))
@@ -176,28 +246,63 @@ async def build_select_detail(
 
 @share_api.get("/metadata/")
 async def get_file_metadata(code: str, ip: str = Depends(ip_limit["metadata"])):
-    has, file_code = await get_code_file_by_code(code)
-    if not has:
-        ip_limit["metadata"].add_ip(ip)
-        return APIResponse(code=404, detail=file_code)
-
-    assert isinstance(file_code, FileCodes)
-    ip_limit["metadata"].add_ip(ip)
-    return APIResponse(detail=build_file_metadata(file_code))
+    return await _resolve_metadata(code, ip)
 
 
 @share_api.post("/metadata/")
 async def post_file_metadata(
     data: SelectFileModel, ip: str = Depends(ip_limit["metadata"])
 ):
-    has, file_code = await get_code_file_by_code(data.code)
-    if not has:
-        ip_limit["metadata"].add_ip(ip)
-        return APIResponse(code=404, detail=file_code)
+    return await _resolve_metadata(data.code, ip)
 
-    assert isinstance(file_code, FileCodes)
+
+async def _resolve_metadata(code: str, ip: str):
+    has, file_code = await get_code_file_by_code(code)
+    if has:
+        assert isinstance(file_code, FileCodes)
+        ip_limit["metadata"].add_ip(ip)
+        return APIResponse(detail=build_file_metadata(file_code))
+
+    parcel = await _lookup_ready_parcel(code)
+    if parcel and not await parcel.is_expired():
+        ip_limit["metadata"].add_ip(ip)
+        remaining = parcel.expired_count if parcel.expired_count > 0 else None
+        return APIResponse(
+            detail={
+                "code": parcel.code,
+                "name": parcel.title or f"{parcel.file_count} 个文件",
+                "title": parcel.title,
+                "size": parcel.total_size,
+                "type": "parcel",
+                "is_text": False,
+                "is_parcel": True,
+                "file_count": parcel.file_count,
+                "created_at": parcel.created_at,
+                "expired_at": parcel.expired_at,
+                "expired_count": parcel.expired_count,
+                "used_count": parcel.used_count,
+                "remaining_downloads": remaining,
+            }
+        )
+
+    box = await _lookup_box_by_code(code)
+    if box and not await box.is_expired():
+        ip_limit["metadata"].add_ip(ip)
+        return APIResponse(
+            detail={
+                "code": box.drop_code,
+                "type": "collect_box",
+                **_public_box_info(box),
+            }
+        )
+
+    p2p_room = p2p_manager.get_room(code)
+    if p2p_room:
+        ip_limit["metadata"].add_ip(ip)
+        return APIResponse(detail=_public_p2p_summary(p2p_room))
+
     ip_limit["metadata"].add_ip(ip)
-    return APIResponse(detail=build_file_metadata(file_code))
+    return APIResponse(code=404, detail=file_code)
 
 
 
@@ -225,11 +330,100 @@ async def get_code_file(code: str, ip: str = Depends(ip_limit["error"])):
     )
 
 
+async def _consume_parcel_usage(parcel: Parcels) -> bool:
+    now = await get_now()
+    eligible = (
+        Q(expired_count__gt=0)
+        | Q(expired_count__lt=0, expired_at__gt=now)
+        | Q(expired_count__lt=0, expired_at=None)
+    )
+    updated = await Parcels.filter(Q(id=parcel.id, status="ready") & eligible).update(
+        expired_count=Case(
+            When(expired_count__gt=0, then=F("expired_count") - 1),
+            default=F("expired_count"),
+        ),
+        used_count=F("used_count") + 1,
+    )
+    if not updated:
+        return False
+    await parcel.refresh_from_db()
+    remaining = parcel.expired_count if parcel.expired_count > 0 else None
+    emit_webhook_event(
+        "share.picked",
+        {
+            "code": parcel.code,
+            "name": parcel.title or f"{parcel.file_count} files",
+            "kind": "parcel",
+            "file_count": parcel.file_count,
+            "size": parcel.total_size,
+            "used_count": parcel.used_count,
+            "remaining_downloads": remaining,
+            "expired_at": (
+                parcel.expired_at.isoformat() if parcel.expired_at is not None else None
+            ),
+        },
+    )
+    return True
+
+
 @share_api.post("/select/")
 async def select_file(data: SelectFileModel, ip: str = Depends(ip_limit["error"])):
     file_storage: FileStorageInterface = storages[settings.file_storage]()
     has, file_code = await get_code_file_by_code(data.code)
     if not has:
+        # Check multi-file parcels
+        parcel = await _lookup_ready_parcel(data.code)
+        if parcel:
+            if await parcel.is_expired():
+                ip_limit["error"].add_ip(ip)
+                return APIResponse(code=404, detail="包裹已过期")
+            if not await _consume_parcel_usage(parcel):
+                return APIResponse(code=404, detail="包裹已过期")
+            items = (
+                await ParcelItems.filter(parcel_id=parcel.id)
+                .order_by("sort_order", "id")
+                .all()
+            )
+            key = await get_select_token(f"parcel:{parcel.code.upper()}", offset=0)
+            return APIResponse(detail=build_parcel_select_payload(parcel, items, key))
+
+        # Check reverse collect boxes (strictly public metadata only)
+        box = await _lookup_box_by_code(data.code)
+        if box and not await box.is_expired():
+            return APIResponse(
+                detail={
+                    "code": box.drop_code,
+                    "name": box.title,
+                    "size": 0,
+                    "type": "collect_box",
+                    "is_text": False,
+                    "content": None,
+                    "download_url": None,
+                    "created_at": box.created_at,
+                    "expired_at": box.expires_at,
+                    "expired_count": -1,
+                    "used_count": box.submitted_count,
+                    "remaining_downloads": None,
+                    **_public_box_info(box),
+                }
+            )
+
+        # Check active P2P direct transfer rooms
+        p2p_room = p2p_manager.get_room(data.code)
+        if p2p_room:
+            return APIResponse(
+                detail={
+                    **_public_p2p_summary(p2p_room),
+                    "content": None,
+                    "download_url": None,
+                    "created_at": None,
+                    "expired_at": None,
+                    "expired_count": -1,
+                    "used_count": 0,
+                    "remaining_downloads": None,
+                }
+            )
+
         ip_limit["error"].add_ip(ip)
         return APIResponse(code=404, detail=file_code)
 
@@ -243,6 +437,17 @@ async def select_file(data: SelectFileModel, ip: str = Depends(ip_limit["error"]
         return APIResponse(code=404, detail="文件已过期")
     if not consumes_on_download:
         detail.update(build_file_metadata(file_code))
+    if file_code.burn_after_view and file_code.text is not None:
+        await _burn_file_code_record(file_code, file_storage)
+        return JSONResponse(
+            APIResponse(detail=detail).model_dump(mode="json"),
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+    if file_code.is_encrypted or file_code.burn_after_view:
+        return JSONResponse(
+            APIResponse(detail=detail).model_dump(mode="json"),
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
     return APIResponse(detail=detail)
 
 
@@ -268,13 +473,33 @@ async def download_file(key: str, code: str, ip: str = Depends(ip_limit["error"]
     assert isinstance(file_code, FileCodes)
     if not await consume_file_usage(file_code):
         return JSONResponse(APIResponse(code=404, detail="文件已过期").model_dump(), status_code=404)
-    return (
-        APIResponse(detail=file_code.text)
-        if file_code.text is not None
-        else response_from_download(
-            await get_stored_download(file_code, file_storage), allow_ranges=file_code.expired_count < 0
+    if file_code.text is not None:
+        resp: Response = JSONResponse(
+            APIResponse(detail=file_code.text).model_dump(mode="json"),
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+            if (file_code.is_encrypted or file_code.burn_after_view)
+            else None,
         )
+        if file_code.burn_after_view:
+            await _burn_file_code_record(file_code, file_storage)
+        return resp
+    download_resp = response_from_download(
+        await get_stored_download(file_code, file_storage),
+        allow_ranges=file_code.expired_count < 0 and not file_code.burn_after_view,
     )
+    if file_code.is_encrypted or file_code.burn_after_view:
+        download_resp.headers["Cache-Control"] = "no-store"
+        download_resp.headers["X-Content-Type-Options"] = "nosniff"
+    if file_code.burn_after_view:
+        existing_bg = getattr(download_resp, "background", None)
+
+        async def _burn_after_send():
+            if existing_bg is not None:
+                await existing_bg()
+            await _burn_file_code_record(file_code, file_storage)
+
+        download_resp.background = BackgroundTask(_burn_after_send)
+    return download_resp
 
 
 chunk_api = APIRouter(prefix="/chunk", tags=["切片"])

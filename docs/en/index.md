@@ -21,14 +21,23 @@ hero:
 
 features:
   - icon: 01
-    title: Share instantly
-    details: Files and text in one flow, with batch, chunked, and resumable uploads
+    title: Instant share & parcels
+    details: Unified file and text sharing with chunked resume, multi-file parcels, and streaming ZIP
   - icon: 02
-    title: Flexible expiry
-    details: Expire by time or retrieval count, or keep content permanently
+    title: Zero-knowledge E2EE & burn
+    details: Browser-side AES-256-GCM encryption with keys kept in URL # fragment and instant burn
   - icon: 03
+    title: Reverse collect boxes
+    details: Write-isolated drop codes so submitters cannot see each other’s files
+  - icon: 04
+    title: Hybrid P2P & PWA share
+    details: WebRTC direct transfer with one-click locker fallback and PWA Web Share Target
+  - icon: 05
+    title: CLI & MCP 2.0
+    details: Native curl -T / /raw/ endpoints, SSRF-hardened webhooks, and 7-tool bidirectional MCP 2.0
+  - icon: 06
     title: Own your data
-    details: Local, S3, OneDrive, WebDAV, and OpenDAL storage
+    details: Local, S3, OneDrive, WebDAV, and OpenDAL storage under your control
 ---
 
 ## Start in 30 seconds

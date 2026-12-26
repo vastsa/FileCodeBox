@@ -186,6 +186,14 @@ _NO_SPA_FALLBACK_PREFIXES = (
     "/chunk/",
     "/presign/",
     "/mcp/",
+    "/upload/",
+    "/raw/",
+    "/parcel/",
+    "/collect/",
+    "/p2p/",
+    "/manifest.webmanifest",
+    "/sw.js",
+    "/share-target",
 )
 
 
@@ -253,6 +261,74 @@ async def index(request=None, exc=None):
 @router.get("/robots.txt")
 async def robots():
     return HTMLResponse(content=settings.robots_text, media_type="text/plain")
+
+
+@router.get("/manifest.webmanifest", include_in_schema=False)
+async def pwa_manifest():
+    site_name = str(settings.name or "FileCodeBox").split(" - ")[0].strip() or "FileCodeBox"
+    theme_key = str(settings.themes_select or "").strip("/")
+    icon_src = (
+        f"/{theme_key}/assets/favicon.svg"
+        if theme_key.startswith("themes/")
+        else "/assets/favicon.svg"
+    )
+    manifest = {
+        "name": str(settings.name or "FileCodeBox"),
+        "short_name": site_name[:16],
+        "description": str(settings.description or "Lightweight self-hosted file locker"),
+        "start_url": "/",
+        "scope": "/",
+        "display": "standalone",
+        "theme_color": "#121211",
+        "background_color": "#f2f1ec",
+        "icons": [
+            {
+                "src": icon_src,
+                "sizes": "any",
+                "type": "image/svg+xml",
+                "purpose": "any maskable",
+            }
+        ],
+        "share_target": {
+            "action": "/share-target",
+            "method": "POST",
+            "enctype": "multipart/form-data",
+            "params": {
+                "title": "title",
+                "text": "text",
+                "url": "url",
+                "files": [
+                    {
+                        "name": "files",
+                        "accept": ["*/*"],
+                    }
+                ],
+            },
+        },
+    }
+    return JSONResponse(
+        content=manifest,
+        media_type="application/manifest+json",
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+@router.get("/sw.js", include_in_schema=False)
+async def service_worker():
+    sw_path = resolve_theme_file("sw.js")
+    return FileResponse(
+        sw_path,
+        media_type="application/javascript",
+        headers={
+            "Cache-Control": "no-cache",
+            "Service-Worker-Allowed": "/",
+        },
+    )
+
+
+@router.api_route("/share-target", methods=["GET", "POST"], include_in_schema=False)
+async def share_target_fallback():
+    return RedirectResponse(url="/#/send", status_code=303)
 
 
 @router.post("/")

@@ -5,7 +5,12 @@ from tortoise import connections
 from tortoise.expressions import Q
 from tortoise.functions import Sum
 
-from apps.base.models import FileCodes, StorageReservation
+from apps.base.models import (
+    CollectSubmissions,
+    FileCodes,
+    ParcelItems,
+    StorageReservation,
+)
 from apps.base.local_share import LOCAL_REF_MARKER
 from core.settings import settings
 from core.utils import get_now
@@ -68,11 +73,17 @@ async def get_storage_usage() -> dict[str, int | None]:
     now = await get_now()
     # SQL 聚合：此函数在每次上传配额检查时调用，禁止全表拉取（D3）
     used_rows = await owned_storage_queryset().filter(size__gt=0).annotate(total=Sum("size")).values("total")
+    parcel_rows = await ParcelItems.filter(size__gt=0).annotate(total=Sum("size")).values("total")
+    collect_rows = await CollectSubmissions.filter(size__gt=0).annotate(total=Sum("size")).values("total")
     reserved_rows = await StorageReservation.filter(expires_at__gt=now).annotate(
         total=Sum("size")
     ).values("total")
     limit = get_storage_limit()
-    used_bytes = used_rows[0]["total"] or 0
+    used_bytes = (
+        (used_rows[0]["total"] or 0)
+        + (parcel_rows[0]["total"] or 0)
+        + (collect_rows[0]["total"] or 0)
+    )
     reserved_bytes = reserved_rows[0]["total"] or 0
     return {
         "limit": limit,
@@ -108,6 +119,8 @@ async def reserve_storage(token: str, size: int, ttl_seconds: int) -> None:
             SELECT {ph[0]}, {ph[1]}, {ph[2]}
             WHERE (
                 COALESCE((SELECT SUM(size) FROM filecodes WHERE size > 0 AND (file_path IS NULL OR file_path != '{LOCAL_REF_MARKER}')), 0)
+                + COALESCE((SELECT SUM(size) FROM parcelitems WHERE size > 0), 0)
+                + COALESCE((SELECT SUM(size) FROM collectsubmissions WHERE size > 0), 0)
                 + COALESCE((SELECT SUM(size) FROM storagereservation WHERE size > 0 AND expires_at > {ph[3]}), 0)
                 + {ph[4]}
             ) <= {ph[5]}

@@ -158,6 +158,35 @@ Supported storage types:
 
 For detailed storage configuration, see [Storage Configuration](/en/guide/storage).
 
+## P2P Direct Transfer Settings
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `p2p_enabled` | int | `1` | Enable WebRTC P2P direct transfer (`1`=on, `0`=off) |
+| `p2p_ice_servers` | list | `[]` | List of STUN/TURN server URLs (e.g. `stun:stun.l.google.com:19302`) |
+
+## Webhook Notification Settings
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `webhook_enabled` | int | `0` | Enable outbound webhooks |
+| `webhook_url` | string | `""` | Callback URL (private/loopback targets are blocked by default) |
+| `webhook_format` | string | `auto` | Payload format: `auto`, `json`, `feishu`, `dingtalk`, `bark` |
+| `webhook_events` | list | all 3 | Events: `share.created`, `share.picked`, `collect.submitted` |
+| `webhook_secret` | string | `""` | Optional HMAC-SHA256 secret sent via `X-FCB-Signature` header |
+| `webhook_allow_private` | int | `0` | Allow private/LAN webhook URLs (enable only for self-hosted internal bots) |
+
+Webhooks send metadata only (pickup code, filename, size), never text content or visitor IPs. Use **Admin → Settings → Webhooks → Send test** to verify delivery.
+
+## MCP 2.0 Settings
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `mcp_require_token` | int | `0` | Require admin Bearer token on all MCP requests |
+| `mcp_allow_pickup` | int | `1` | Allow the `pickup_code` retrieval tool |
+
+See [MCP 2.0 Integration](/en/guide/mcp).
+
 ## Configuration Examples
 
 ### Example 1: Small Personal Use

@@ -207,6 +207,18 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
     }
+
+    # P2P 信令 SSE 长连接禁用缓冲
+    location /p2p/ {
+        proxy_pass http://127.0.0.1:12345;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+    }
     
     # 静态资源缓存
     location /assets {
@@ -262,6 +274,26 @@ your-domain.com {
     }
 }
 ```
+
+## 零知识端到端加密与阅后即焚
+
+- **浏览器端加密**：启用「端到端加密」后，文本与文件在离开浏览器前使用 Web Crypto **AES-256-GCM** 加密（大文件按 4 MiB 分帧并绑定 AAD 与递增 nonce）；可选填二次暗语并通过 **PBKDF2-SHA256（600,000 次迭代）** 派生密钥。
+- **密钥不落服务端**：未设置暗语时，随机密钥仅写入分享链接的 `#` 片段（浏览器不会将该片段发送到服务器），且不会存入本机历史记录。
+- **后台不可预览**：管理员文件列表与详情抽屉会自动拦截 E2EE 分享的明文预览请求（返回 HTTP 400）。
+- **阅后即焚**：启用 `burn_after_view` 后，取件完成时服务端立即删除记录并清理底层存储文件。
+- **安全上下文要求**：Web Crypto 仅在 `https://` 或 `http://localhost` 下可用。
+
+## Webhook SSRF 防护与 HMAC 签名
+
+- 默认拦截内网、回环、链路本地及保留 IP 段，并在发送前执行 DNS 解析校验，防止 SSRF。
+- 禁用 HTTP 重定向（`allow_redirects=False`），防止 302 跳转到内网地址。
+- 载荷仅含元数据（取件码、文件名、大小、事件类型），不包含文本正文与访问者 IP。
+- 配置 `webhook_secret` 后自动附带 HMAC-SHA256 请求头 `X-FCB-Signature`，便于接收方验签。
+
+## HTML 沙盒预览与反向收件箱写隔离
+
+- **HTML 沙盒预览**：前台预览 HTML 文件时使用 `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer">`，刻意不授予 `allow-same-origin`，阻断脚本读取站点 Cookie、Token 或父页面 DOM。
+- **反向收件箱写隔离**：投递码（`drop_code`）仅具备查询公开元信息与投递能力，无法读取他人提交的内容；查看、封箱、打包下载与销毁均需独立的 `manage_token`（通过 `X-Collect-Token` 请求头或管理链接访问）。
 
 ## 安全检查清单
 

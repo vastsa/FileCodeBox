@@ -32,6 +32,9 @@ class FileCodes(models.Model):
     file_hash = fields.CharField(max_length=64, null=True)
     is_chunked = fields.BooleanField(default=False)
     upload_id = fields.CharField(max_length=36, null=True)
+    is_encrypted = fields.BooleanField(default=False)
+    enc_meta: Any = fields.TextField(null=True)
+    burn_after_view = fields.BooleanField(default=False)
 
     async def is_expired(self):
         if self.expired_at is None:
@@ -99,6 +102,88 @@ class StorageReservation(models.Model):
     token = fields.CharField(max_length=64, unique=True, index=True)
     size = fields.BigIntField()
     expires_at = fields.DatetimeField(index=True)
+
+
+class Parcels(models.Model):
+    """多文件包裹：单个取件码关联多个文件与可选附言。"""
+
+    id = fields.IntField(pk=True)
+    code = fields.CharField(max_length=255, unique=True, index=True)
+    title = fields.CharField(max_length=255, default="")
+    note: Any = fields.TextField(null=True)
+    total_size = fields.BigIntField(default=0)
+    file_count = fields.IntField(default=0)
+    expired_at: Any = fields.DatetimeField(null=True, index=True)
+    expired_count = fields.IntField(default=-1)
+    used_count = fields.IntField(default=0)
+    status = fields.CharField(max_length=20, default="draft", index=True)
+    draft_token_hash: Any = fields.CharField(max_length=64, null=True)
+    is_encrypted = fields.BooleanField(default=False)
+    enc_meta: Any = fields.TextField(null=True)
+    created_at = fields.DatetimeField(auto_now_add=True, index=True)
+
+    async def is_expired(self) -> bool:
+        if self.expired_at is None:
+            return self.expired_count == 0
+        if self.expired_count < 0:
+            return self.expired_at < await get_now()
+        return self.expired_count <= 0
+
+
+class ParcelItems(models.Model):
+    """包裹中的单个文件项。"""
+
+    id = fields.IntField(pk=True)
+    parcel_id = fields.IntField(index=True)
+    file_name = fields.CharField(max_length=255)
+    prefix = fields.CharField(max_length=255, default="")
+    suffix = fields.CharField(max_length=255, default="")
+    uuid_file_name = fields.CharField(max_length=255)
+    file_path = fields.CharField(max_length=255)
+    size = fields.BigIntField(default=0)
+    content_type = fields.CharField(max_length=128, default="application/octet-stream")
+    sort_order = fields.IntField(default=0)
+    created_at = fields.DatetimeField(auto_now_add=True)
+
+
+class CollectBoxes(models.Model):
+    """反向收件箱：投递者写隔离，箱主凭 manage_token 管理。"""
+
+    id = fields.IntField(pk=True)
+    drop_code = fields.CharField(max_length=64, unique=True, index=True)
+    manage_token_hash = fields.CharField(max_length=64, unique=True, index=True)
+    title = fields.CharField(max_length=120)
+    description = fields.TextField(default="")
+    max_files = fields.IntField(default=20)
+    max_file_size = fields.BigIntField(default=0)
+    allowed_exts: Any = fields.JSONField(default=list)
+    submitted_count = fields.IntField(default=0)
+    total_size = fields.BigIntField(default=0)
+    expires_at = fields.DatetimeField(null=True, index=True)
+    is_closed = fields.BooleanField(default=False, index=True)
+    created_at = fields.DatetimeField(auto_now_add=True, index=True)
+
+    async def is_expired(self) -> bool:
+        if self.expires_at is None:
+            return False
+        return self.expires_at < await get_now()
+
+
+class CollectSubmissions(models.Model):
+    """收件箱中的单条投递记录。"""
+
+    id = fields.IntField(pk=True)
+    box_id = fields.IntField(index=True)
+    file_name = fields.CharField(max_length=255, default="")
+    prefix = fields.CharField(max_length=255, default="")
+    suffix = fields.CharField(max_length=255, default="")
+    uuid_file_name = fields.CharField(max_length=255, null=True)
+    file_path = fields.CharField(max_length=255, null=True)
+    text = fields.TextField(null=True)
+    size = fields.BigIntField(default=0)
+    content_type = fields.CharField(max_length=128, default="application/octet-stream")
+    sender_note = fields.CharField(max_length=200, default="")
+    created_at = fields.DatetimeField(auto_now_add=True, index=True)
 
 
 file_codes_pydantic = pydantic_model_creator(FileCodes, name="FileCodes")

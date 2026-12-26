@@ -30,12 +30,16 @@ from apps.admin.schemas import (
     DeleteItem,
     LoginData,
     UpdateFileData,
+    WebhookTestData,
 )
 from core.response import APIResponse
 from apps.base.config import keyvalue_write_lock
 from apps.base.dependencies import get_client_ip
-from apps.base.models import FileCodes, KeyValue
+from apps.base.collect_views import _delete_box_record
+from apps.base.models import CollectBoxes, FileCodes, KeyValue, Parcels
+from apps.base.parcel_views import _delete_parcel_record
 from apps.base.quota import owned_storage_queryset
+from core.storage import FileStorageInterface, storages
 from tortoise.expressions import Q
 from tortoise.functions import Count, Sum
 from apps.admin.dependencies import (
@@ -44,8 +48,10 @@ from apps.admin.dependencies import (
     verify_token,
 )
 from core.logger import logger
+from core.security import WEBHOOK_FORMATS, validate_webhook_url
 from core.settings import settings
 from core.utils import get_now, hash_password, password_needs_rehash, verify_password
+from core.webhooks import send_webhook_once
 from apps.base.utils import ip_limit
 
 admin_api = APIRouter(
@@ -572,6 +578,69 @@ async def update_config(
     return APIResponse()
 
 
+@admin_api.post("/webhook/test")
+async def test_webhook(
+    data: WebhookTestData,
+    file_service: FileService = Depends(get_file_service),
+):
+    candidate_url = (
+        str(data.url).strip()
+        if data.url is not None
+        else str(getattr(settings, "webhook_url", "") or "").strip()
+    )
+    if not candidate_url:
+        raise HTTPException(status_code=400, detail="请先填写 Webhook 回调地址")
+
+    candidate_format = (
+        str(data.format).strip().lower()
+        if data.format is not None
+        else str(getattr(settings, "webhook_format", "auto") or "auto").strip().lower()
+    )
+    if candidate_format not in WEBHOOK_FORMATS:
+        raise HTTPException(status_code=400, detail="webhook_format 配置值无效")
+
+    allow_private = (
+        bool(data.allow_private)
+        if data.allow_private is not None
+        else bool(int(getattr(settings, "webhook_allow_private", 0) or 0))
+    )
+
+    try:
+        safe_url = await asyncio.to_thread(
+            validate_webhook_url,
+            candidate_url,
+            allow_private=allow_private,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if data.clear_secret:
+        secret = ""
+    elif data.secret is not None and data.secret.strip() != "":
+        if len(data.secret.strip()) > 256:
+            raise HTTPException(status_code=400, detail="webhook_secret 长度不能超过 256")
+        secret = data.secret.strip()
+    else:
+        secret = str(getattr(settings, "webhook_secret", "") or "")
+
+    result = await send_webhook_once(
+        url=safe_url,
+        event="webhook.test",
+        data={"code": "TEST0", "name": "webhook-test", "kind": "test", "size": 0},
+        fmt=candidate_format,
+        secret=secret,
+        allow_private=allow_private,
+    )
+    await file_service.record_admin_activity(
+        action="webhook.test",
+        target_type="config",
+        target_name="webhook",
+        count=1,
+        meta={"ok": bool(result.get("ok")), "format": result.get("format")},
+    )
+    return APIResponse(detail=result)
+
+
 @admin_api.get("/file/download")
 async def file_download(
     id: int,
@@ -651,3 +720,116 @@ async def update_file(
         expired_count=data.expired_count,
     )
     return APIResponse(detail="更新成功")
+
+
+@admin_api.get("/parcel/list")
+async def list_parcels(page: int = 1, size: int = 20):
+    page = max(1, page)
+    size = max(1, min(100, size))
+    qs = Parcels.filter(status="ready")
+    total = await qs.count()
+    rows = await qs.order_by("-created_at", "-id").offset((page - 1) * size).limit(size)
+    data = [
+        {
+            "id": p.id,
+            "code": p.code,
+            "title": p.title,
+            "file_count": p.file_count,
+            "total_size": p.total_size,
+            "used_count": p.used_count,
+            "expired_at": p.expired_at,
+            "expired_count": p.expired_count,
+            "is_expired": await p.is_expired(),
+            "created_at": p.created_at,
+        }
+        for p in rows
+    ]
+    return APIResponse(detail={"page": page, "size": size, "total": total, "data": data})
+
+
+@admin_api.delete("/parcel/delete")
+async def delete_parcel(
+    data: IDData,
+    file_service: FileService = Depends(get_file_service),
+):
+    parcel = await Parcels.filter(id=data.id).first()
+    if not parcel:
+        raise HTTPException(status_code=404, detail="包裹不存在")
+    code = parcel.code
+    storage: FileStorageInterface = storages[settings.file_storage]()
+    await _delete_parcel_record(parcel, storage)
+    await file_service.record_admin_activity(
+        action="parcel.delete",
+        target_type="parcel",
+        target_id=data.id,
+        target_name=code,
+        count=1,
+    )
+    return APIResponse(detail={"ok": True})
+
+
+@admin_api.get("/collect/list")
+async def list_collect_boxes(page: int = 1, size: int = 20):
+    page = max(1, page)
+    size = max(1, min(100, size))
+    qs = CollectBoxes.all()
+    total = await qs.count()
+    rows = await qs.order_by("-created_at", "-id").offset((page - 1) * size).limit(size)
+    data = [
+        {
+            "id": b.id,
+            "drop_code": b.drop_code,
+            "title": b.title,
+            "submitted_count": b.submitted_count,
+            "max_files": b.max_files,
+            "total_size": b.total_size,
+            "is_closed": bool(b.is_closed),
+            "is_expired": await b.is_expired(),
+            "expires_at": b.expires_at,
+            "created_at": b.created_at,
+        }
+        for b in rows
+    ]
+    return APIResponse(detail={"page": page, "size": size, "total": total, "data": data})
+
+
+@admin_api.post("/collect/toggle")
+async def toggle_collect_box(
+    data: IDData,
+    file_service: FileService = Depends(get_file_service),
+):
+    box = await CollectBoxes.filter(id=data.id).first()
+    if not box:
+        raise HTTPException(status_code=404, detail="收件箱不存在")
+    box.is_closed = not box.is_closed
+    await box.save(update_fields=["is_closed"])
+    await file_service.record_admin_activity(
+        action="collect.toggle",
+        target_type="collect",
+        target_id=box.id,
+        target_name=box.drop_code,
+        count=1,
+        meta={"is_closed": bool(box.is_closed)},
+    )
+    return APIResponse(detail={"is_closed": bool(box.is_closed)})
+
+
+@admin_api.delete("/collect/delete")
+async def delete_collect_box(
+    data: IDData,
+    file_service: FileService = Depends(get_file_service),
+):
+    box = await CollectBoxes.filter(id=data.id).first()
+    if not box:
+        raise HTTPException(status_code=404, detail="收件箱不存在")
+    drop_code = box.drop_code
+    storage: FileStorageInterface = storages[settings.file_storage]()
+    await _delete_box_record(box, storage)
+    await file_service.record_admin_activity(
+        action="collect.delete",
+        target_type="collect",
+        target_id=data.id,
+        target_name=drop_code,
+        count=1,
+    )
+    return APIResponse(detail={"ok": True})

@@ -1,10 +1,14 @@
 # FileCodeBox API Documentation
 
-## API Version: 2.5.6
+## API Version: 2.10.2
 
 ## Table of Contents
 - [Authentication](#authentication)
 - [Share API](#share-api)
+- [CLI Upload & Raw Fetch](#cli-upload-raw-fetch)
+- [Multi-File Parcels](#multi-file-parcels)
+- [Reverse Collect Boxes](#reverse-collect-boxes)
+- [P2P Signaling](#p2p-signaling)
 - [Admin API](#admin-api)
 
 ## Authentication
@@ -207,6 +211,60 @@ Download shared file.
 | key | string | Yes | Download key |
 | code | string | Yes | File share code |
 
+**Optional E2EE & Burn Fields**
+
+Both `POST /share/text/` and `POST /share/file/` also accept:
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `is_encrypted` | bool / int | `false` | Mark payload as client-side E2EE encrypted |
+| `enc_meta` | string (JSON) | `""` | Encryption metadata (algorithm, salt, frame size, original MIME/name) |
+| `burn_after_view` | bool / int | `false` | Delete record and stored file immediately upon retrieval |
+
+## CLI Upload & Raw Fetch
+
+- **PUT** `/upload` / `/upload/{filename}`: stream raw body upload (`curl -T`)
+- **POST** `/upload`: multipart or raw body upload
+- **GET** `/raw/{code}`: fetch raw file stream or plain text
+
+Optional headers: `X-FCB-Expire-Style` (`day`/`hour`/`minute`/`count`/`forever`), `X-FCB-Expire-Value`, `X-FCB-Filename`.  
+Optional query parameter: `?format=code|url|raw|json`.
+
+## Multi-File Parcels
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/parcel/init` | Initialize a parcel draft; returns `parcel_id` and `token` |
+| POST | `/parcel/{parcel_id}/item` | Upload an item (`X-Parcel-Token` header) |
+| POST | `/parcel/{parcel_id}/complete` | Seal parcel and issue pickup code (`X-Parcel-Token` header) |
+| DELETE | `/parcel/{parcel_id}` | Cancel and clean up an unsealed draft (`X-Parcel-Token` header) |
+| GET | `/parcel/{code}/item/{item_id}` | Download a single item inside the parcel |
+| GET | `/parcel/{code}/zip` | Stream all parcel items as a `.zip` archive |
+
+## Reverse Collect Boxes
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/collect/create` | Create a collect box; returns `drop_code` and private `manage_token` |
+| GET | `/collect/{drop_code}` | Fetch public metadata (slots left, allowed types) |
+| POST | `/collect/{drop_code}/submit` | Submit a file or text (write-isolated) |
+| GET | `/collect/manage/info` | List submissions (`X-Collect-Token` header) |
+| GET | `/collect/manage/item/{submission_id}` | Download a submission (`X-Collect-Token` header) |
+| GET | `/collect/manage/zip` | Stream all submissions as `.zip` (`X-Collect-Token` header) |
+| POST | `/collect/manage/toggle` | Close or reopen box (`X-Collect-Token` header) |
+| DELETE | `/collect/manage` | Destroy box and all submissions (`X-Collect-Token` header) |
+
+## P2P Signaling
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/p2p/room` | Create a P2P room; returns pickup code and `X-P2P-Token` |
+| POST | `/p2p/room/{code}/join` | Join room as receiver and obtain signaling token |
+| GET | `/p2p/room/{code}/events` | SSE signaling event stream (`X-P2P-Token` header) |
+| POST | `/p2p/room/{code}/signal` | Relay SDP offer/answer or ICE candidate (`X-P2P-Token` header) |
+| POST | `/p2p/room/{code}/fallback` | Notify receiver of fallback to locker pickup (`X-P2P-Token` header) |
+| DELETE | `/p2p/room/{code}` | Close and remove room (`X-P2P-Token` header) |
+
 ## Admin API
 
 ### Admin Login
@@ -306,6 +364,17 @@ Get system configuration.
 **PATCH** `/admin/config/update`
 
 Update system configuration.
+
+### Webhooks, Parcels & Collect Moderation
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/admin/webhook/test` | Send a test webhook using current or saved settings |
+| GET | `/admin/parcel/list` | Paginated list of multi-file parcels |
+| DELETE | `/admin/parcel/delete` | Delete a parcel and its stored files |
+| GET | `/admin/collect/list` | Paginated list of reverse collect boxes |
+| POST | `/admin/collect/toggle` | Close or reopen a collect box |
+| DELETE | `/admin/collect/delete` | Delete a collect box and all submissions |
 
 ## Error Response
 

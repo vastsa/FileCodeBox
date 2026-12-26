@@ -69,3 +69,11 @@ class FileViewPresetData(BaseModel):
 
 class FileViewPresetDeleteData(BaseModel):
     id: str
+
+
+class WebhookTestData(BaseModel):
+    url: Optional[str] = None
+    format: Optional[str] = None
+    secret: Optional[str] = None
+    clear_secret: bool = False
+    allow_private: Optional[bool] = None

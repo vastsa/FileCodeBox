@@ -12,10 +12,13 @@ from apps.base.config import keyvalue_write_lock, refresh_settings, validate_upl
 from core.security import (
     INTERNAL_CONFIG_KEYS,
     OUTBOUND_ENDPOINT_CONFIG_KEYS,
+    WEBHOOK_EVENTS,
+    WEBHOOK_FORMATS,
     generate_jwt_secret,
     validate_admin_password,
     validate_outbound_endpoint,
     validate_outbound_hostname,
+    validate_webhook_url,
 )
 from apps.base.models import KeyValue
 from core.storage import storages
@@ -34,6 +37,8 @@ class ConfigService:
         "onedrive_proxy",
         "open_upload",
         "mcp_require_token",
+        "mcp_allow_pickup",
+        "p2p_enabled",
         "port",
         "s3_proxy",
         "server_port",
@@ -44,6 +49,8 @@ class ConfigService:
         "upload_minute",
         "upload_size",
         "webdav_proxy",
+        "webhook_allow_private",
+        "webhook_enabled",
     }
     FLOAT_FIELDS = {"opacity"}
 
@@ -58,11 +65,14 @@ class ConfigService:
         config["themes_choices"] = choices
         config["server_workers"] = 1
         config["admin_token"] = ""
+        config["webhook_has_secret"] = bool(config.get("webhook_secret"))
+        config["webhook_secret"] = ""
         for key in INTERNAL_CONFIG_KEYS:
             config.pop(key, None)
         return config
 
     async def update_config(self, data: dict):
+        webhook_clear_secret = bool(data.get("webhook_clear_secret"))
         update_data = {
             key: value
             for key, value in data.items()
@@ -71,6 +81,66 @@ class ConfigService:
             and key != "themes_choices"
             and not (value == "" and key in self.INT_FIELDS | self.FLOAT_FIELDS)
         }
+
+        if webhook_clear_secret:
+            update_data["webhook_secret"] = ""
+        elif "webhook_secret" in update_data:
+            raw_secret = update_data["webhook_secret"]
+            if not isinstance(raw_secret, str):
+                raise HTTPException(status_code=400, detail="webhook_secret 配置值格式错误")
+            cleaned_secret = raw_secret.strip()
+            if cleaned_secret == "":
+                # 空串代表前端保留已有密钥的占位行为。
+                update_data.pop("webhook_secret", None)
+            elif len(cleaned_secret) > 256:
+                raise HTTPException(status_code=400, detail="webhook_secret 长度不能超过 256")
+            else:
+                update_data["webhook_secret"] = cleaned_secret
+
+        if "webhook_format" in update_data:
+            fmt = str(update_data["webhook_format"] or "").strip().lower()
+            if fmt not in WEBHOOK_FORMATS:
+                raise HTTPException(status_code=400, detail="webhook_format 配置值无效")
+            update_data["webhook_format"] = fmt
+
+        if "webhook_events" in update_data:
+            raw_events = update_data["webhook_events"]
+            if not isinstance(raw_events, list) or not all(
+                isinstance(item, str) for item in raw_events
+            ):
+                raise HTTPException(status_code=400, detail="webhook_events 必须是事件名称列表")
+            deduped: list[str] = []
+            for item in raw_events:
+                if item not in WEBHOOK_EVENTS:
+                    raise HTTPException(status_code=400, detail=f"未知 Webhook 事件：{item}")
+                if item not in deduped:
+                    deduped.append(item)
+            update_data["webhook_events"] = deduped
+
+        if "p2p_ice_servers" in update_data:
+            raw_ice = update_data["p2p_ice_servers"]
+            if not isinstance(raw_ice, list) or not all(
+                isinstance(item, str) for item in raw_ice
+            ):
+                raise HTTPException(status_code=400, detail="p2p_ice_servers 必须是字符串列表")
+            cleaned_ice: list[str] = []
+            for item in raw_ice:
+                entry = item.strip()
+                if not entry:
+                    continue
+                if any(ch.isspace() or ord(ch) < 32 for ch in entry):
+                    raise HTTPException(status_code=400, detail=f"ICE 地址格式无效：{entry}")
+                lower = entry.lower()
+                if not lower.startswith(("stun:", "stuns:", "turn:", "turns:")):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"ICE 地址必须以 stun:/stuns:/turn:/turns: 开头：{entry}",
+                    )
+                if entry not in cleaned_ice:
+                    cleaned_ice.append(entry)
+            if len(cleaned_ice) > 10:
+                raise HTTPException(status_code=400, detail="p2p_ice_servers 最多支持 10 个地址")
+            update_data["p2p_ice_servers"] = cleaned_ice
 
         if "footer_content" in update_data and not isinstance(update_data["footer_content"], str):
             raise HTTPException(status_code=400, detail="footer_content 配置值格式错误")
@@ -171,3 +241,30 @@ class ConfigService:
                 next_config[endpoint_key] = await asyncio.to_thread(validator, candidate)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
+
+        current_wh_url = str(current_config.get("webhook_url") or "")
+        candidate_wh_url = str(next_config.get("webhook_url") or "")
+        current_wh_enabled = bool(int(current_config.get("webhook_enabled", 0) or 0))
+        next_wh_enabled = bool(int(next_config.get("webhook_enabled", 0) or 0))
+        current_allow_priv = bool(int(current_config.get("webhook_allow_private", 0) or 0))
+        next_allow_priv = bool(int(next_config.get("webhook_allow_private", 0) or 0))
+
+        if next_wh_enabled and not candidate_wh_url.strip():
+            raise HTTPException(status_code=400, detail="启用 Webhook 时必须填写回调地址")
+
+        should_validate_webhook = (
+            candidate_wh_url != current_wh_url
+            or (next_wh_enabled and not current_wh_enabled)
+            or (current_allow_priv and not next_allow_priv)
+        )
+        if should_validate_webhook and candidate_wh_url.strip():
+            try:
+                next_config["webhook_url"] = await asyncio.to_thread(
+                    validate_webhook_url,
+                    candidate_wh_url,
+                    allow_private=next_allow_priv,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+        elif candidate_wh_url != current_wh_url:
+            next_config["webhook_url"] = candidate_wh_url.strip()

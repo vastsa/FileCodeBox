@@ -28,12 +28,17 @@ from apps.base.tasks import (
     delete_expire_files,
 )
 from apps.base.views import share_api, chunk_api, presign_api
+from apps.base.cli_routes import cli_api
+from apps.base.parcel_views import parcel_api
+from apps.base.collect_views import collect_api
+from apps.base.p2p import p2p_api, p2p_manager
 from apps.base.mcp import router as mcp_router
 from core.database import db_startup_lock, init_db
 from core.errors import StorageError
 from core.logger import get_log_level_name, is_access_log_enabled, logger
 from core.settings import settings
 from core.version import APP_VERSION
+from core.webhooks import shutdown_webhooks
 
 
 @asynccontextmanager
@@ -63,6 +68,8 @@ async def lifespan(app: FastAPI):
             presign_cleanup_task,
             return_exceptions=True,
         )
+        await shutdown_webhooks()
+        await p2p_manager.shutdown()
         await Tortoise.close_connections()
         logger.info("应用已关闭")
 
@@ -137,6 +144,10 @@ app.include_router(presign_api)
 app.include_router(presign_api, prefix="/api")
 app.include_router(admin_api)
 app.include_router(pages_router)
+app.include_router(cli_api)
+app.include_router(parcel_api)
+app.include_router(collect_api)
+app.include_router(p2p_api)
 app.include_router(mcp_router)
 
 # 404 时返回主题首页（index 兼任 exception handler 与 GET / 路由）

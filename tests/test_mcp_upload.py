@@ -20,6 +20,11 @@ async def test_mcp_initialize_and_list_tools(initialized_client):
     assert {tool["name"] for tool in tools_response.json()["result"]["tools"]} == {
         "share_text",
         "share_file",
+        "share_parcel",
+        "pickup_code",
+        "create_drop_slot",
+        "check_drop_slot",
+        "create_upload_ticket",
     }
 
 

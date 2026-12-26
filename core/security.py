@@ -185,3 +185,92 @@ def validate_outbound_hostname(value: Any) -> str:
     if not host or _endpoint_host_is_denied(host):
         raise ValueError(f"端点不允许指向内网/保留地址：{hostname}")
     return hostname
+
+
+WEBHOOK_EVENTS = ("share.created", "share.picked", "collect.submitted")
+WEBHOOK_FORMATS = ("auto", "json", "feishu", "dingtalk", "bark")
+
+
+def resolve_and_validate_webhook_host(
+    host: str, *, allow_private: bool = False
+) -> list[str]:
+    """Resolve webhook hostname and validate every returned IP.
+
+    When allow_private is False, fails closed if DNS resolution fails or if any
+    resolved IP is private, loopback, link-local, reserved, multicast, or
+    unspecified (mitigates SSRF and DNS rebinding).
+    """
+    normalized = host.strip("[]").lower()
+    if not normalized:
+        raise ValueError("Webhook 地址缺少主机名")
+    if not allow_private and (
+        normalized == "localhost" or normalized.endswith(_ENDPOINT_HOST_DENY_SUFFIXES)
+    ):
+        raise ValueError(f"Webhook 地址不允许指向内网/本地域名：{host}")
+
+    # Literal IP check
+    try:
+        ip = ipaddress.ip_address(normalized)
+    except ValueError:
+        ip = None
+
+    if ip is not None:
+        if not allow_private and _endpoint_ip_is_denied(str(ip)):
+            raise ValueError(f"Webhook 地址不允许指向内网/保留地址：{host}")
+        return [str(ip)]
+
+    try:
+        infos = socket.getaddrinfo(normalized, None)
+    except (socket.gaierror, UnicodeError, OSError) as exc:
+        if allow_private:
+            return []
+        raise ValueError(f"Webhook 域名解析失败：{host}") from exc
+
+    resolved: list[str] = []
+    for info in infos:
+        ip_str = str(info[4][0])
+        if not allow_private and _endpoint_ip_is_denied(ip_str):
+            raise ValueError(f"Webhook 域名解析到内网/保留地址：{host} -> {ip_str}")
+        if ip_str not in resolved:
+            resolved.append(ip_str)
+    if not resolved and not allow_private:
+        raise ValueError(f"Webhook 域名未返回有效 IP：{host}")
+    return resolved
+
+
+def validate_webhook_url(
+    value: Any, *, allow_private: bool = False, resolve_dns: bool = False
+) -> str:
+    """Strictly validate a Webhook callback URL in ALL environments.
+
+    Unlike validate_outbound_endpoint, this validator never relaxes checks
+    outside production because webhooks may be configured on dev/staging
+    instances exposed to untrusted admins or tested before rollout.
+    """
+    url = str(value or "").strip()
+    if not url:
+        return ""
+    if any(ch.isspace() for ch in url):
+        raise ValueError("Webhook 地址不能包含空白字符")
+
+    parts = urlsplit(url)
+    if parts.scheme.lower() not in _ENDPOINT_SCHEME_WHITELIST:
+        raise ValueError(f"Webhook 协议必须是 http(s)：{url}")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("Webhook 地址不能包含用户名或密码")
+    host = parts.hostname or ""
+    if not host:
+        raise ValueError(f"Webhook 地址缺少主机名：{url}")
+
+    # Validate port range explicitly if present
+    try:
+        _ = parts.port
+    except ValueError as exc:
+        raise ValueError(f"Webhook 端口无效：{url}") from exc
+
+    if resolve_dns:
+        resolve_and_validate_webhook_host(host, allow_private=allow_private)
+    elif not allow_private and _endpoint_host_is_denied(host):
+        raise ValueError(f"Webhook 地址不允许指向内网/保留地址：{url}")
+
+    return url

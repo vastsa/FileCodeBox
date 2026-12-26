@@ -7,6 +7,7 @@ failure rollback/cleanup.
 """
 import base64
 import hashlib
+import json
 import os
 
 from fastapi import HTTPException, UploadFile
@@ -16,6 +17,7 @@ from tortoise.transactions import in_transaction
 from core.logger import logger
 from core.settings import settings
 from core.storage import FileStorageInterface, StoredDownload, StoredFile, storages
+from core.webhooks import emit_webhook_event
 
 from apps.base.file_validation import validate_header_bytes, validate_upload_file
 from apps.base.upload_sessions import retire_presign
@@ -100,6 +102,52 @@ def chunk_reservation_ttl() -> int:
     return ttl
 
 
+def validate_enc_meta(raw: str | None) -> str:
+    """Validate client-side E2EE metadata envelope JSON without inspecting secrets."""
+    if not raw or not isinstance(raw, str):
+        raise HTTPException(status_code=400, detail="缺少端到端加密元数据")
+    if len(raw.encode("utf-8")) > 8192:
+        raise HTTPException(status_code=400, detail="加密元数据过大")
+    try:
+        meta = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="加密元数据格式无效") from exc
+    if not isinstance(meta, dict):
+        raise HTTPException(status_code=400, detail="加密元数据必须是 JSON 对象")
+    if meta.get("v") != 1:
+        raise HTTPException(status_code=400, detail="不支持的加密版本")
+    if meta.get("alg") != "AES-256-GCM":
+        raise HTTPException(status_code=400, detail="不支持的加密算法")
+    if meta.get("kdf") not in {"none", "pbkdf2-sha256"}:
+        raise HTTPException(status_code=400, detail="不支持的密钥派生方式")
+    return json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
+
+
+def _emit_share_created(
+    *,
+    code: str,
+    name: str,
+    kind: str,
+    size: int,
+    expired_at,
+    expired_count: int,
+    is_encrypted: bool = False,
+) -> None:
+    """Emit share.created webhook with metadata only (never text/file contents)."""
+    emit_webhook_event(
+        "share.created",
+        {
+            "code": code,
+            "name": name,
+            "kind": kind,
+            "size": size,
+            "expired_at": expired_at.isoformat() if expired_at is not None else None,
+            "expired_count": expired_count,
+            "is_encrypted": is_encrypted,
+        },
+    )
+
+
 class FileUploadService:
     """统一的文件上传服务"""
 
@@ -141,11 +189,25 @@ class FileUploadService:
             used_count=used_count,
             **extra_fields,
         )
+        _emit_share_created(
+            code=code,
+            name=file_name,
+            kind="file",
+            size=file_size,
+            expired_at=expired_at,
+            expired_count=expired_count,
+        )
         return code
 
     @staticmethod
     async def create_text_share(
-        text: str, expire_value: int, expire_style: str
+        text: str,
+        expire_value: int,
+        expire_style: str,
+        *,
+        is_encrypted: bool = False,
+        enc_meta: str | None = None,
+        burn_after_view: bool = False,
     ) -> str:
         """文本分享：配额预留 → 建分享记录 → 释放配额。"""
         text_size = len(text.encode("utf-8"))
@@ -155,6 +217,8 @@ class FileUploadService:
             expired_at, expired_count, used_count, code = await get_expire_info(
                 expire_value, expire_style
             )
+            if burn_after_view:
+                expired_count = 1
             await FileCodes.create(
                 code=code,
                 text=text,
@@ -162,19 +226,40 @@ class FileUploadService:
                 expired_count=expired_count,
                 used_count=used_count,
                 size=text_size,
-                prefix="Text",
+                prefix="Encrypted" if is_encrypted else "Text",
+                is_encrypted=is_encrypted,
+                enc_meta=enc_meta if is_encrypted else None,
+                burn_after_view=burn_after_view,
             )
         finally:
             await release_storage(token)
+        _emit_share_created(
+            code=code,
+            name="Encrypted" if is_encrypted else "Text",
+            kind="text",
+            size=text_size,
+            expired_at=expired_at,
+            expired_count=expired_count,
+            is_encrypted=is_encrypted,
+        )
         return code
 
     @staticmethod
     async def create_file_share(
-        file: UploadFile, *, size: int, expire_value: int, expire_style: str
+        file: UploadFile,
+        *,
+        size: int,
+        expire_value: int,
+        expire_style: str,
+        is_encrypted: bool = False,
+        enc_meta: str | None = None,
+        burn_after_view: bool = False,
     ) -> dict[str, str]:
         """文件分享：路径生成 → 配额预留 → 存储写入 → 建分享记录，失败回滚已存文件。"""
+        effective_name = "encrypted.fcbenc" if is_encrypted else (file.filename or "")
+        effective_ct = "application/octet-stream" if is_encrypted else file.content_type
         path, suffix, prefix, uuid_file_name, save_path = (
-            await FileUploadService.generate_file_path(file.filename or "")
+            await FileUploadService.generate_file_path(effective_name)
         )
         token = f"file:{uuid.uuid4().hex}"
         await reserve_storage(token, size, ttl_seconds=3600)
@@ -183,7 +268,9 @@ class FileUploadService:
             expired_at, expired_count, used_count, code = await get_expire_info(
                 expire_value, expire_style
             )
-            await storage.save_file(file.file, save_path, file.content_type)
+            if burn_after_view:
+                expired_count = 1
+            await storage.save_file(file.file, save_path, effective_ct)
             await FileCodes.create(
                 code=code,
                 prefix=prefix,
@@ -194,6 +281,9 @@ class FileUploadService:
                 expired_at=expired_at,
                 expired_count=expired_count,
                 used_count=used_count,
+                is_encrypted=is_encrypted,
+                enc_meta=enc_meta if is_encrypted else None,
+                burn_after_view=burn_after_view,
             )
         except Exception:
             await rollback_saved_file(
@@ -204,7 +294,16 @@ class FileUploadService:
             await release_storage(token)
         # UploadFile.filename 类型为 str | None；路径生成已用 "" 兜底，
         # 响应处保持 str 以匹配 dict[str, str] 契约
-        return {"code": code, "name": file.filename or ""}
+        _emit_share_created(
+            code=code,
+            name=effective_name,
+            kind="file",
+            size=size,
+            expired_at=expired_at,
+            expired_count=expired_count,
+            is_encrypted=is_encrypted,
+        )
+        return {"code": code, "name": effective_name}
 
     @staticmethod
     async def complete_chunked_upload(
@@ -319,6 +418,14 @@ class FileUploadService:
             await rollback_saved_file(storage, path, safe_file_name, context="分片发布失败", upload_id=upload_id)
             raise
         await cleanup_parts()
+        _emit_share_created(
+            code=code,
+            name=safe_file_name,
+            kind="file",
+            size=chunk_info.file_size,
+            expired_at=expired_at,
+            expired_count=expired_count,
+        )
         return {"code": code, "name": safe_file_name}
 
     @staticmethod

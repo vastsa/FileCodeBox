@@ -624,6 +624,8 @@ class FileService:
             "is_chunked": file_code.is_chunked,
             "upload_id": file_code.upload_id,
             "is_local_ref": is_local_ref(file_code),
+            "is_encrypted": bool(getattr(file_code, "is_encrypted", False)),
+            "burn_after_view": bool(getattr(file_code, "burn_after_view", False)),
         }
         data.update(
             {
@@ -1442,6 +1444,8 @@ class FileService:
             raise HTTPException(status_code=404, detail="文件不存在")
         if file_code.text is None:
             raise HTTPException(status_code=400, detail="仅文本分享支持预览")
+        if file_code.is_encrypted:
+            raise HTTPException(status_code=400, detail="该文件已端到端加密，服务端无法预览")
 
         content = file_code.text
         preview = content[:max_chars]

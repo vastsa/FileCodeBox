@@ -7,7 +7,8 @@ from fastapi import UploadFile, HTTPException
 from typing import Optional, Tuple
 
 from apps.base.dependencies import IPRateLimit
-from apps.base.models import FileCodes
+from apps.base.models import CollectBoxes, FileCodes, Parcels
+from apps.base.p2p import p2p_manager
 from core.settings import settings
 from core.utils import (
     get_random_num,
@@ -100,7 +101,12 @@ async def get_random_code(style: str | None = None) -> str:
             if code_style == "number"
             else await get_random_string()
         )
-        if not await FileCodes.filter(code=code).exists():
+        if (
+            not await FileCodes.filter(code=code).exists()
+            and not await Parcels.filter(code=code).exists()
+            and not await CollectBoxes.filter(drop_code=code).exists()
+            and not p2p_manager.has_code(code)
+        ):
             return str(code)
     raise HTTPException(status_code=503, detail="暂无可用提取码，请稍后重试或联系管理员")
 

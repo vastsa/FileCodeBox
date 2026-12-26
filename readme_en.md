@@ -44,18 +44,44 @@ docker run -d --restart unless-stopped \
 ```
 
 Open `http://localhost:12345` and complete first-run setup. Pin a version in production; `latest` tracks the newest stable release.
-## MCP for AI clients
+## CLI quick transfer
 
-FileCodeBox supports **MCP over Streamable HTTP**, allowing compatible AI clients to create text and file shares. Use `http://<your-server>:12345/mcp` (or `http://localhost:12345/mcp` for a local instance). No token is required by default. The available tools are `share_text` and `share_file`. If guest uploads are disabled or MCP token validation is enabled, configure `Authorization: Bearer <admin token>` in the client.
+Upload and fetch straight from your terminal with `curl`:
 
-See the [MCP integration guide](https://fcb-docs.aiuo.net/en/guide/mcp).
+```bash
+# Upload a file (returns pickup code; supports ?format=code|url|raw|json)
+curl -T ./archive.zip http://localhost:12345/upload/archive.zip
+
+# Pipe text with optional expiry headers
+echo "hello locker" | curl -T - \
+  -H "X-FCB-Expire-Style: hour" \
+  -H "X-FCB-Expire-Value: 2" \
+  http://localhost:12345/upload/note.txt
+
+# Fetch raw file or text
+curl -fsSL http://localhost:12345/raw/<code>
+```
+
+## MCP 2.0 for AI clients
+
+FileCodeBox supports **MCP 2.0 (Streamable HTTP)** at `http://<your-server>:12345/mcp` (or `http://localhost:12345/mcp` locally), with no token required by default. It exposes 7 bidirectional tools:
+
+- **Share**: `share_text`, `share_file`, `share_parcel` (multi-file/text bundle), `create_upload_ticket` (issues a one-time `PUT /mcp/upload/{ticket}` streaming URL — no Base64, no admin token exposure)
+- **Pickup & Collect**: `pickup_code` (controlled by `mcp_allow_pickup`; does not decrypt E2EE shares), `create_drop_slot` (reverse collect box), `check_drop_slot` (supports up to 30s long-polling)
+
+If guest uploads are disabled or `mcp_require_token` is enabled, configure `Authorization: Bearer <admin token>` in the client. See the [MCP integration guide](https://fcb-docs.aiuo.net/en/guide/mcp).
 
 ## Simple, yet capable
 
 <table>
 <tr>
-<td width="33%" valign="top"><b>Share instantly</b><br /><sub>Files and text in one flow, with drag, paste, batch, and chunked uploads.</sub></td>
-<td width="33%" valign="top"><b>Expire on your terms</b><br /><sub>Expire by time or retrieval count, keep forever, and clean up automatically.</sub></td>
+<td width="33%" valign="top"><b>Instant share & parcels</b><br /><sub>Files and text in one flow with drag, paste, chunked resume, native multi-file parcels, and streaming ZIP downloads.</sub></td>
+<td width="33%" valign="top"><b>Zero-knowledge E2EE & burn</b><br /><sub>Browser-side AES-256-GCM framed encryption (optional PBKDF2 passphrase) with keys kept in the URL <code>#</code> fragment; burn-after-read deletes immediately.</sub></td>
+<td width="33%" valign="top"><b>Reverse collect boxes</b><br /><sub>Write-isolated drop codes and links so submitters cannot see each other’s files; manage, close, or download ZIP via an owner token.</sub></td>
+</tr>
+<tr>
+<td width="33%" valign="top"><b>Hybrid P2P & PWA share</b><br /><sub>WebRTC direct transfer with zero server storage and one-click fallback to the locker, plus PWA Web Share Target integration.</sub></td>
+<td width="33%" valign="top"><b>CLI & hardened webhooks</b><br /><sub>Native <code>curl -T</code> and <code>/raw/</code> endpoints; Feishu, DingTalk, Bark, and HMAC-SHA256 webhooks with SSRF protection.</sub></td>
 <td width="33%" valign="top"><b>Own your data</b><br /><sub>Local, S3, OneDrive, WebDAV, and OpenDAL storage on infrastructure you control.</sub></td>
 </tr>
 </table>
@@ -79,7 +105,7 @@ See the [MCP integration guide](https://fcb-docs.aiuo.net/en/guide/mcp).
 
 <div align="center">
 
-`FastAPI`　`Vue 3`　`SQLite`　`Docker`　`S3`　`WebDAV`　`Dark Mode`
+`FastAPI`　`Vue 3`　`SQLite`　`Docker`　`Web Crypto`　`WebRTC`　`MCP 2.0`　`S3`　`WebDAV`　`Dark Mode`
 
 </div>
 

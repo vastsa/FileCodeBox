@@ -44,19 +44,45 @@ docker run -d --restart unless-stopped \
 ```
 
 访问 `http://localhost:12345`，完成首次初始化。生产环境建议固定版本号；`latest` 指向最新正式版。
-## AI 客户端与 MCP
+## 终端快传 (CLI)
 
-FileCodeBox 支持 **MCP Streamable HTTP**，可从兼容的 AI 客户端创建文本和文件分享。服务端点为 `http://<你的服务器地址>:12345/mcp`（本机部署可用 `http://localhost:12345/mcp`），默认无需 Token。工具包括 `share_text` 和 `share_file`。若关闭游客上传或启用 MCP Token 校验，客户端需配置 `Authorization: Bearer <管理员 Token>`。
+无需浏览器，直接用 `curl` 上传与取件：
 
-详见 [MCP 接入指南](https://fcb-docs.aiuo.net/guide/mcp)。
+```bash
+# 上传文件（默认返回取件码，支持 ?format=code|url|raw|json）
+curl -T ./archive.zip http://localhost:12345/upload/archive.zip
+
+# 管道寄出文本（可选有效期请求头）
+echo "hello locker" | curl -T - \
+  -H "X-FCB-Expire-Style: hour" \
+  -H "X-FCB-Expire-Value: 2" \
+  http://localhost:12345/upload/note.txt
+
+# 命令行直取文件或文本
+curl -fsSL http://localhost:12345/raw/<取件码>
+```
+
+## AI 客户端与 MCP 2.0
+
+FileCodeBox 支持 **MCP 2.0 (Streamable HTTP)**，服务端点为 `http://<你的服务器地址>:12345/mcp`（本机为 `http://localhost:12345/mcp`），默认无需 Token。提供 7 个双向工具：
+
+- **写入**：`share_text`、`share_file`、`share_parcel`（多文件/文本包裹）、`create_upload_ticket`（签发一次性 `PUT /mcp/upload/{ticket}` 流式上传票据，免 Base64、不暴露管理员令牌）
+- **读取与收件**：`pickup_code`（受 `mcp_allow_pickup` 开关控制，不解密端到端加密分享）、`create_drop_slot`（创建反向收件箱）、`check_drop_slot`（可选最长 30 秒长等待获取投递内容）
+
+若关闭游客上传或启用 `mcp_require_token`，客户端需配置 `Authorization: Bearer <管理员 Token>`。详见 [MCP 接入指南](https://fcb-docs.aiuo.net/guide/mcp)。
 
 ## 简单，但足够强大
 
 <table>
 <tr>
-<td width="33%" valign="top"><b>即传即取</b><br /><sub>文件与文本统一分享，支持拖拽、粘贴、批量与分片上传。</sub></td>
-<td width="33%" valign="top"><b>按需失效</b><br /><sub>按时间、取件次数或永久保存，自动清理过期内容。</sub></td>
-<td width="33%" valign="top"><b>数据自主</b><br /><sub>本地、S3、OneDrive、WebDAV 与 OpenDAL，数据留在自己的基础设施。</sub></td>
+<td width="33%" valign="top"><b>即传即取 & 多文件包裹</b><br /><sub>文件与文本统一分享，支持拖拽、粘贴、分片续传，多文件原生打包为单码包裹并支持服务端流式 ZIP 下载。</sub></td>
+<td width="33%" valign="top"><b>零知识 E2EE & 阅后即焚</b><br /><sub>浏览器本地 AES-256-GCM 分帧加密（可选 PBKDF2 二次暗语），密钥仅存于 URL <code>#</code> 片段；阅后即焚在取件后立即销毁。</sub></td>
+<td width="33%" valign="top"><b>反向收件箱</b><br /><sub>生成写隔离投递码与链接，他人仅可投递、互不可见；箱主通过独立管理凭证查看、封箱或打包下载。</sub></td>
+</tr>
+<tr>
+<td width="33%" valign="top"><b>P2P 直传 & PWA 分享</b><br /><sub>支持 WebRTC 点对点直传（不占服务器存储，可一键回退存柜），并内置 PWA Web Share Target 支持系统菜单快传。</sub></td>
+<td width="33%" valign="top"><b>终端快传 & Webhook</b><br /><sub>原生 <code>curl -T</code> 与 <code>/raw/</code> 接口；支持飞书、钉钉、Bark 与 HMAC-SHA256 签名 Webhook（默认拦截内网防 SSRF）。</sub></td>
+<td width="33%" valign="top"><b>数据自主</b><br /><sub>本地、S3、OneDrive、WebDAV 与 OpenDAL，数据完全留在自己的基础设施。</sub></td>
 </tr>
 </table>
 
@@ -79,7 +105,7 @@ FileCodeBox 支持 **MCP Streamable HTTP**，可从兼容的 AI 客户端创建�
 
 <div align="center">
 
-`FastAPI`　`Vue 3`　`SQLite`　`Docker`　`S3`　`WebDAV`　`Dark Mode`
+`FastAPI`　`Vue 3`　`SQLite`　`Docker`　`Web Crypto`　`WebRTC`　`MCP 2.0`　`S3`　`WebDAV`　`Dark Mode`
 
 </div>
 

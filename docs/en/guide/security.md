@@ -208,6 +208,18 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
     }
+
+    # Disable buffering for P2P SSE signaling
+    location /p2p/ {
+        proxy_pass http://127.0.0.1:12345;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+    }
     
     # Static resource caching
     location /assets {
@@ -263,6 +275,26 @@ your-domain.com {
     }
 }
 ```
+
+## Zero-Knowledge E2EE & Burn-After-Reading
+
+- **Client-side encryption**: When enabled, text and files are encrypted in the browser with Web Crypto **AES-256-GCM** (4 MiB framed chunks with AAD binding and incrementing nonces). Optional passphrases derive keys via **PBKDF2-SHA256 (600,000 iterations)**.
+- **Keys never leave the client**: Generated keys stay in the URL `#` fragment (never transmitted to the server) and are excluded from local browser history.
+- **No admin plaintext preview**: Admin preview endpoints reject encrypted items with HTTP 400.
+- **Burn after reading**: Shares created with `burn_after_view=1` are deleted immediately from both the database and storage backend upon retrieval.
+- **HTTPS requirement**: Web Crypto requires `https://` or `http://localhost`.
+
+## Webhook SSRF Protection & HMAC Signing
+
+- Blocks private, loopback, link-local, and reserved IP ranges by default and validates resolved DNS addresses to prevent SSRF.
+- Disables HTTP redirects (`allow_redirects=False`) so targets cannot bounce to internal hosts.
+- Sends metadata only (never text bodies or visitor IPs).
+- Signs payloads with HMAC-SHA256 in the `X-FCB-Signature` header when `webhook_secret` is configured.
+
+## Sandboxed HTML Preview & Collect Box Write Isolation
+
+- **HTML sandbox**: HTML previews render inside `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer">` without `allow-same-origin`, isolating them from cookies, tokens, and the parent origin.
+- **Collect box write isolation**: The public `drop_code` only exposes box metadata and submission endpoints; listing, closing, ZIP export, and deletion require the private `manage_token` (`X-Collect-Token`).
 
 ## Security Checklist
 
