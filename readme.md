@@ -1,14 +1,14 @@
 <div align="center">
 
-<img src="./docs/public/logo_small.png" alt="FileCodeBox" width="96" />
+<img src="./docs/public/logo_small.png" alt="" width="80" />
 
 # FileCodeBox
 
-### 像取快递一样取文件
+**像取快递一样取文件。**
 
-一个轻量、现代的自托管文件分享工具。无需注册，上传后获得口令，对方输入即可取件。
+一个自托管的文件中转站。寄出文件或文字，把取件码告诉对方；要向多人收资料，就发一个投递链接。
 
-[在线演示](https://share.lanol.cn)　·　[使用文档](https://fcb-docs.aiuo.net/)　·　[English](./readme_en.md)
+[在线体验](https://share.lanol.cn)　·　[Docker 部署](#docker-部署)　·　[终端快传](#终端快传)　·　[使用文档](https://fcb-docs.aiuo.net/)　·　[English](./readme_en.md)
 
 [![Release](https://img.shields.io/github/v/release/vastsa/FileCodeBox?style=flat-square&color=111111)](https://github.com/vastsa/FileCodeBox/releases/latest)
 [![Docker Pulls](https://img.shields.io/docker/pulls/lanol/filecodebox?style=flat-square&logo=docker&color=111111)](https://hub.docker.com/r/lanol/filecodebox)
@@ -17,19 +17,24 @@
 
 <br />
 
-<img src="./.github/images/readme/banner_zh.webp" alt="FileCodeBox" width="100%" />
+<img src="./.github/images/readme/banner_zh.webp" alt="FileCodeBox 取件界面" width="100%" />
 
 </div>
 
-## 2026 默认主题（主分支）
+## 这次想怎么传？
 
-新安装默认使用 **2026**，取件和寄件在同一页面，支持深色模式。升级保留已保存的主题；如需切换，在后台将主题目录设为 `themes/2026`。镜像仍内置 **2023、2024** 主题，但两者已冻结为维护模式（仅修兼容与安全问题），新功能统一在 **2026**（`FileCodeBoxNext`）迭代。
+| 场景 | 选择 | 怎么用 |
+| --- | --- | --- |
+| 给同事发一组文件 | **包裹** | 多个文件共用一个取件码，对方可以按需下载，也可以打包成 ZIP。 |
+| 向全班收作业 | **收件箱** | 把投递链接发到群里，每个人只能提交，看不到别人的文件。自己保管管理凭证，收齐后封箱下载。 |
+| 在两台设备间传文件 | **P2P 直传** | 双方同时在线，文件不写入服务器存储。连不上时可改用存柜。 |
+| 临时分享一段文字 | **限时分享** | 粘贴文字，设置有效期或取件次数。只想让对方取一次，可选阅后即焚。 |
 
-在 **后台 → 设置 → 站点 → 页脚** 编辑文字或链接，留空恢复 [FileCodeBox 仓库](https://github.com/vastsa/FileCodeBox)链接。主题静态资源支持按目录隔离（`/themes/<name>/assets/*`，同时保留 `/assets/*` 兼容旧主题）。从源码部署时，将 [FileCodeBoxNext](https://github.com/vastsa/FileCodeBoxNext) 与后端放在同级目录，在前端目录执行 `pnpm install --frozen-lockfile` 和 `pnpm build:theme`。
+> **分享私密文件时，请发送完整链接。** 开启端到端加密后，浏览器会在上传前加密文件。密钥在链接的 `#` 后面，仅凭取件码无法解密。如果还设置了暗语，建议通过另一种渠道告知对方。
 
-> **部署说明**：当前架构明确为**单 worker 异步模式**（基于 SQLite WAL、进程内限流与内置清理任务，`server_workers` 固定为 `1`）。如需多副本高可用部署，需先引入外部数据库与共享限流存储。
+手机上，在支持系统分享的浏览器中安装 FileCodeBox（PWA），就能从相册或文件管理器的分享菜单直接寄件。
 
-## 一条命令开始
+## Docker 部署
 
 ```bash
 docker run -d --restart unless-stopped \
@@ -43,90 +48,65 @@ docker run -d --restart unless-stopped \
   lanol/filecodebox:2.12.0 # x-release-please-version
 ```
 
-访问 `http://localhost:12345`，完成首次初始化。生产环境建议固定版本号；`latest` 指向最新正式版。
-## 终端快传 (CLI)
+打开 [localhost:12345](http://localhost:12345) 完成初始化。在默认设置下，访客无需注册即可寄件。试着粘贴一段文字寄出，再用另一台设备访问同一站点，输入取件码。
 
-无需浏览器，直接用 `curl` 上传与取件：
+- **升级**：保留挂载到 `/app/data` 的目录。生产环境建议固定镜像版本，`latest` 跟随最新正式版。
+- **存储**：默认保存在本地，也可接入 [S3、OneDrive、WebDAV 或 OpenDAL](https://fcb-docs.aiuo.net/guide/storage)。已有 NAS 文件？参考 [Compose 示例](./docker-compose.yml)，把目录只读挂载到 `/app/data/local`，在后台「本地分享」直接生成取件码。
+- **运行方式**：请使用单实例、单 worker（`server_workers=1`）。SQLite、进程内限流和定时清理任务依赖这一部署方式。
+
+<details>
+<summary>升级后找不到新功能？检查主题设置</summary>
+
+新安装默认使用 **2026** 主题，寄件和取件在同一页，支持深色模式。升级会保留原主题，在后台将主题目录改为 `themes/2026` 即可切换。2023 和 [2024](https://github.com/vastsa/FileCodeBoxFronted) 主题仅接收兼容性与安全修复。
+
+从源码构建时，将 [FileCodeBoxNext](https://github.com/vastsa/FileCodeBoxNext) 与后端放在同级目录，在前端目录执行 `pnpm install --frozen-lockfile` 和 `pnpm build:theme`。
+
+</details>
+
+## 终端快传
+
+用 `curl` 寄出一段文字，再用返回的取件码读回来：
 
 ```bash
-# 上传文件（默认返回取件码，支持 ?format=code|url|raw|json）
-curl -T ./archive.zip http://localhost:12345/upload/archive.zip
-
-# 管道寄出文本（可选有效期请求头）
-echo "hello locker" | curl -T - \
-  -H "X-FCB-Expire-Style: hour" \
-  -H "X-FCB-Expire-Value: 2" \
-  http://localhost:12345/upload/note.txt
-
-# 命令行直取文件或文本
-curl -fsSL http://localhost:12345/raw/<取件码>
+base=http://localhost:12345
+code=$(printf 'Hello, FileCodeBox!\n' | curl -fsS -T - "$base/upload/note.txt?format=code")
+curl -fsSL "$base/raw/$code"
 ```
 
-## AI 客户端与 MCP 2.0
+上传文件时，也可以直接返回分享链接。下面的链接两小时后过期：
 
-FileCodeBox 支持 **MCP 2.0 (Streamable HTTP)**，服务端点为 `http://<你的服务器地址>:12345/mcp`（本机为 `http://localhost:12345/mcp`），默认无需 Token。提供 7 个双向工具：
+```bash
+curl -fsS -T ./archive.zip \
+  -H 'X-FCB-Expire-Style: hour' \
+  -H 'X-FCB-Expire-Value: 2' \
+  'http://localhost:12345/upload/archive.zip?format=url'
+```
 
-- **写入**：`share_text`、`share_file`、`share_parcel`（多文件/文本包裹）、`create_upload_ticket`（签发一次性 `PUT /mcp/upload/{ticket}` 流式上传票据，免 Base64、不暴露管理员令牌）
-- **读取与收件**：`pickup_code`（受 `mcp_allow_pickup` 开关控制，不解密端到端加密分享）、`create_drop_slot`（创建反向收件箱）、`check_drop_slot`（可选最长 30 秒长等待获取投递内容）
+## 接入工作流
 
-若关闭游客上传或启用 `mcp_require_token`，客户端需配置 `Authorization: Bearer <管理员 Token>`。详见 [MCP 接入指南](https://fcb-docs.aiuo.net/guide/mcp)。
+| 入口 | 用法 |
+| --- | --- |
+| [MCP 2.0](https://fcb-docs.aiuo.net/guide/mcp) | 在 AI 客户端添加 Streamable HTTP 地址 `http://localhost:12345/mcp`，即可分享文字、文件和包裹，凭码取件或创建收件箱。大文件可用一次性上传票据。 |
+| [Webhook](https://fcb-docs.aiuo.net/guide/configuration) | 在分享创建或被领取时通知飞书、钉钉、Bark 或自建服务。自建服务可校验 HMAC-SHA256 签名。 |
+| [HTTP API](https://fcb-docs.aiuo.net/api/) | 将上传和取件接入脚本。`/upload/` 支持用 `format` 选择取件码（`code`）、分享链接（`url`）、直链（`raw`）或 `json`。 |
 
-## 简单，但足够强大
+MCP 默认无需令牌。关闭游客上传或启用 `mcp_require_token` 后，需在可信客户端配置 `Authorization: Bearer <管理员 Token>`。可用 `mcp_allow_pickup` 单独关闭取件；MCP 不会解密端到端加密的内容。
 
-<table>
-<tr>
-<td width="33%" valign="top"><b>即传即取 & 多文件包裹</b><br /><sub>文件与文本统一分享，支持拖拽、粘贴、分片续传，多文件原生打包为单码包裹并支持服务端流式 ZIP 下载。</sub></td>
-<td width="33%" valign="top"><b>零知识 E2EE & 阅后即焚</b><br /><sub>浏览器本地 AES-256-GCM 分帧加密（可选 PBKDF2 二次暗语），密钥仅存于 URL <code>#</code> 片段；阅后即焚在取件后立即销毁。</sub></td>
-<td width="33%" valign="top"><b>反向收件箱</b><br /><sub>生成写隔离投递码与链接，他人仅可投递、互不可见；箱主通过独立管理凭证查看、封箱或打包下载。</sub></td>
-</tr>
-<tr>
-<td width="33%" valign="top"><b>P2P 直传 & PWA 分享</b><br /><sub>支持 WebRTC 点对点直传（不占服务器存储，可一键回退存柜），并内置 PWA Web Share Target 支持系统菜单快传。</sub></td>
-<td width="33%" valign="top"><b>终端快传 & Webhook</b><br /><sub>原生 <code>curl -T</code> 与 <code>/raw/</code> 接口；支持飞书、钉钉、Bark 与 HMAC-SHA256 签名 Webhook（默认拦截内网防 SSRF）。</sub></td>
-<td width="33%" valign="top"><b>数据自主</b><br /><sub>本地、S3、OneDrive、WebDAV 与 OpenDAL，数据完全留在自己的基础设施。</sub></td>
-</tr>
-</table>
+<details>
+<summary>查看寄件与管理后台截图</summary>
 
-## 从分享，到管理
+| 寄件 | 管理概览 |
+| --- | --- |
+| ![寄件页面](./.github/images/readme/send.webp) | ![管理仪表盘](./.github/images/readme/dashboard.webp) |
+| **文件管理** | **站点设置** |
+| ![文件管理](./.github/images/readme/files.webp) | ![系统设置](./.github/images/readme/settings.webp) |
 
-<table>
-<tr>
-<td width="50%"><img src="./.github/images/readme/send.webp" alt="文件发送页面" /></td>
-<td width="50%"><img src="./.github/images/readme/dashboard.webp" alt="管理仪表盘" /></td>
-</tr>
-</table>
+</details>
 
-<table>
-<tr>
-<td width="33%"><img src="./.github/images/readme/login.webp" alt="管理登录" /></td>
-<td width="33%"><img src="./.github/images/readme/files.webp" alt="文件管理" /></td>
-<td width="33%"><img src="./.github/images/readme/settings.webp" alt="系统设置" /></td>
-</tr>
-</table>
+## 管理与贡献
 
-<div align="center">
+**2.12.0 更新**：后台保存设置时会校验配置。已保存的存储密码、密钥和会话令牌不再回显。留空保留原值，输入新值替换；要删除凭证，请明确选择清除后保存。仍需妥善保护数据库和备份。
 
-`FastAPI`　`Vue 3`　`SQLite`　`Docker`　`Web Crypto`　`WebRTC`　`MCP 2.0`　`S3`　`WebDAV`　`Dark Mode`
+[部署与升级](https://fcb-docs.aiuo.net/guide/getting-started) · [安全设置](https://fcb-docs.aiuo.net/guide/security) · [更新日志](./docs/changelog.md) · [提交 Issue](https://github.com/vastsa/FileCodeBox/issues/new/choose) · [报告安全问题](./SECURITY.md)
 
-</div>
-
-## 继续了解
-
-- [快速开始](https://fcb-docs.aiuo.net/guide/getting-started) · 部署、初始化与升级
-- [存储配置](https://fcb-docs.aiuo.net/guide/storage) · 本地与对象存储
-- [安全设置](https://fcb-docs.aiuo.net/guide/security) · 限流、会话与访问保护
-- [API 文档](https://fcb-docs.aiuo.net/api/) · 上传、取件与管理接口
-- [2026 默认主题源码](https://github.com/vastsa/FileCodeBoxNext) · [2024 主题源码](https://github.com/vastsa/FileCodeBoxFronted)
-
-## 参与项目
-
-欢迎 [提交 Issue](https://github.com/vastsa/FileCodeBox/issues/new/choose) 或 Pull Request。项目基于 [LGPL-3.0](./LICENSE) 发布。
-
-## 免责声明
-
-本项目仅供合法的文件与文本分享场景使用。请勿上传、存储或传播违法、侵权或未经授权的内容；使用者应自行承担部署、数据合规与内容管理责任。
-
-<div align="center">
-
-**如果 FileCodeBox 对你有帮助，欢迎点亮一个 Star。**
-
-</div>
+欢迎提交 Pull Request。项目基于 [LGPL-3.0](./LICENSE) 发布。请仅用于合法分享，勿上传、存储或传播违法、侵权或未经授权的内容。部署者负责站点安全、数据合规与内容管理。

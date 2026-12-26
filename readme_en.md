@@ -1,14 +1,14 @@
 <div align="center">
 
-<img src="./docs/public/logo_small.png" alt="FileCodeBox" width="96" />
+<img src="./docs/public/logo_small.png" alt="" width="80" />
 
 # FileCodeBox
 
-### Share files like picking up a package
+**A self-hosted parcel locker for files and text.**
 
-A lightweight, modern, self-hosted file sharing service. No account required—upload, share the passcode, and retrieve.
+Send a pickup code to share a file or a note. Send a drop link to collect files from a group.
 
-[Live Demo](https://share.lanol.cn)　·　[Documentation](https://fcb-docs.aiuo.net/en/)　·　[简体中文](./readme.md)
+[Live demo](https://share.lanol.cn)　·　[Run with Docker](#run-with-docker)　·　[Terminal transfers](#terminal-transfers)　·　[Documentation](https://fcb-docs.aiuo.net/en/)　·　[简体中文](./readme.md)
 
 [![Release](https://img.shields.io/github/v/release/vastsa/FileCodeBox?style=flat-square&color=111111)](https://github.com/vastsa/FileCodeBox/releases/latest)
 [![Docker Pulls](https://img.shields.io/docker/pulls/lanol/filecodebox?style=flat-square&logo=docker&color=111111)](https://hub.docker.com/r/lanol/filecodebox)
@@ -17,19 +17,24 @@ A lightweight, modern, self-hosted file sharing service. No account required—u
 
 <br />
 
-<img src="./.github/images/readme/banner_en.webp" alt="FileCodeBox" width="100%" />
+<img src="./.github/images/readme/banner_en.webp" alt="FileCodeBox pickup screen" width="100%" />
 
 </div>
 
-## Default 2026 theme (master branch)
+## What would you like to do?
 
-New installations use **2026**, with pickup and sending on one page and support for dark mode. Upgrades keep the saved theme. To switch, set the theme directory to `themes/2026` in the admin panel. The image still bundles **2023** and **2024**, which are now frozen in maintenance mode (compatibility and security fixes only); all new features land in **2026** (`FileCodeBoxNext`).
+| Task | Use | How it works |
+| --- | --- | --- |
+| Send a folder’s worth of files | **Parcel** | Share one code. Your recipient can download individual files or get everything as a ZIP. |
+| Collect assignments from a class | **Collect box** | Post the drop link in the group chat. Students can submit files without seeing anyone else’s work. Keep the owner token private to close the box and download submissions. |
+| Move a file between devices | **Direct P2P** | Keep both devices online. The server never stores the file. If a connection fails, switch to the locker. |
+| Share a temporary note | **Expiring share** | Paste the text and set a time or pickup limit. Choose burn after reading for a single pickup. |
 
-Edit text or links under **Admin → Settings → Site → Footer**. Clear the field to restore the [FileCodeBox repository](https://github.com/vastsa/FileCodeBox) link. Theme assets support isolated paths (`/themes/<name>/assets/*`, with `/assets/*` retained for legacy theme compatibility). For source installs, clone [FileCodeBoxNext](https://github.com/vastsa/FileCodeBoxNext) alongside the backend and run `pnpm install --frozen-lockfile` and `pnpm build:theme` in the frontend directory.
+> **For end-to-end encrypted files, send the full link.** Your browser encrypts the file before upload. The key follows the `#` in the link, so a pickup code alone cannot unlock the file. If you set a passphrase, send it separately.
 
-> **Deployment note**: FileCodeBox is explicitly designed as a **single-worker async service** (`server_workers` is fixed to `1`, matching SQLite WAL, in-process rate limiting, and built-in cleanup tasks). Multi-replica deployments require an external database and shared rate-limit store.
+On supported phones, install FileCodeBox as a progressive web app (PWA) to send files from the share menu in your photo gallery or file manager.
 
-## Start with one command
+## Run with Docker
 
 ```bash
 docker run -d --restart unless-stopped \
@@ -43,90 +48,65 @@ docker run -d --restart unless-stopped \
   lanol/filecodebox:2.12.0 # x-release-please-version
 ```
 
-Open `http://localhost:12345` and complete first-run setup. Pin a version in production; `latest` tracks the newest stable release.
-## CLI quick transfer
+Open [localhost:12345](http://localhost:12345) and finish setup. Guest uploads are on by default. Try sending a note, then visit the same site on another device and enter the pickup code.
 
-Upload and fetch straight from your terminal with `curl`:
+- **Upgrades:** Keep the directory mounted at `/app/data`. Pin a version in production. The `latest` tag tracks the newest stable release.
+- **Storage:** Store files locally by default or connect [S3, OneDrive, WebDAV, or OpenDAL](https://fcb-docs.aiuo.net/en/guide/storage). Already have files on a NAS? Mount the folder read-only at `/app/data/local` as shown in the [Compose example](./docker-compose.yml). Generate codes under Local Sharing in the admin panel without uploading again.
+- **Deployment:** Run one instance with one worker (`server_workers=1`). SQLite, in-process rate limits, and scheduled cleanup rely on this setup.
+
+<details>
+<summary>Missing features after an upgrade? Check the theme</summary>
+
+New installs use the **2026** theme, with sending and pickup on one page and support for dark mode. Upgrades keep your existing theme. Set the theme directory to `themes/2026` in the admin panel to switch. The 2023 and [2024](https://github.com/vastsa/FileCodeBoxFronted) themes receive compatibility and security fixes only.
+
+To build from source, clone [FileCodeBoxNext](https://github.com/vastsa/FileCodeBoxNext) alongside the backend. Run `pnpm install --frozen-lockfile` and `pnpm build:theme` in the frontend directory.
+
+</details>
+
+## Terminal transfers
+
+Send a note with `curl`, then read it back using the returned pickup code:
 
 ```bash
-# Upload a file (returns pickup code; supports ?format=code|url|raw|json)
-curl -T ./archive.zip http://localhost:12345/upload/archive.zip
-
-# Pipe text with optional expiry headers
-echo "hello locker" | curl -T - \
-  -H "X-FCB-Expire-Style: hour" \
-  -H "X-FCB-Expire-Value: 2" \
-  http://localhost:12345/upload/note.txt
-
-# Fetch raw file or text
-curl -fsSL http://localhost:12345/raw/<code>
+base=http://localhost:12345
+code=$(printf 'Hello, FileCodeBox!\n' | curl -fsS -T - "$base/upload/note.txt?format=code")
+curl -fsSL "$base/raw/$code"
 ```
 
-## MCP 2.0 for AI clients
+To upload a file and get a share link that expires in two hours:
 
-FileCodeBox supports **MCP 2.0 (Streamable HTTP)** at `http://<your-server>:12345/mcp` (or `http://localhost:12345/mcp` locally), with no token required by default. It exposes 7 bidirectional tools:
+```bash
+curl -fsS -T ./archive.zip \
+  -H 'X-FCB-Expire-Style: hour' \
+  -H 'X-FCB-Expire-Value: 2' \
+  'http://localhost:12345/upload/archive.zip?format=url'
+```
 
-- **Share**: `share_text`, `share_file`, `share_parcel` (multi-file/text bundle), `create_upload_ticket` (issues a one-time `PUT /mcp/upload/{ticket}` streaming URL — no Base64, no admin token exposure)
-- **Pickup & Collect**: `pickup_code` (controlled by `mcp_allow_pickup`; does not decrypt E2EE shares), `create_drop_slot` (reverse collect box), `check_drop_slot` (supports up to 30s long-polling)
+## Integrations
 
-If guest uploads are disabled or `mcp_require_token` is enabled, configure `Authorization: Bearer <admin token>` in the client. See the [MCP integration guide](https://fcb-docs.aiuo.net/en/guide/mcp).
+| Interface | How to use it |
+| --- | --- |
+| [MCP 2.0](https://fcb-docs.aiuo.net/en/guide/mcp) | Add `http://localhost:12345/mcp` as a Streamable HTTP endpoint in your AI client. Share text, files, or parcels, pick up by code, or create a drop slot. Use a one-time upload ticket for large files. |
+| [Webhooks](https://fcb-docs.aiuo.net/en/guide/configuration) | Notify Feishu, DingTalk, Bark, or your own service when someone creates or picks up a share. Your service can verify HMAC-SHA256 signatures. |
+| [HTTP API](https://fcb-docs.aiuo.net/en/api/) | Script uploads and pickups. On `/upload/`, set `format` to `code`, `url`, `raw`, or `json` for a pickup code, share link, direct link, or JSON response. |
 
-## Simple, yet capable
+MCP requires no token by default. If you disable guest uploads or enable `mcp_require_token`, configure `Authorization: Bearer <admin token>` in a trusted client. Use `mcp_allow_pickup` to disable pickup separately. MCP does not decrypt end-to-end encrypted shares.
 
-<table>
-<tr>
-<td width="33%" valign="top"><b>Instant share & parcels</b><br /><sub>Files and text in one flow with drag, paste, chunked resume, native multi-file parcels, and streaming ZIP downloads.</sub></td>
-<td width="33%" valign="top"><b>Zero-knowledge E2EE & burn</b><br /><sub>Browser-side AES-256-GCM framed encryption (optional PBKDF2 passphrase) with keys kept in the URL <code>#</code> fragment; burn-after-read deletes immediately.</sub></td>
-<td width="33%" valign="top"><b>Reverse collect boxes</b><br /><sub>Write-isolated drop codes and links so submitters cannot see each other’s files; manage, close, or download ZIP via an owner token.</sub></td>
-</tr>
-<tr>
-<td width="33%" valign="top"><b>Hybrid P2P & PWA share</b><br /><sub>WebRTC direct transfer with zero server storage and one-click fallback to the locker, plus PWA Web Share Target integration.</sub></td>
-<td width="33%" valign="top"><b>CLI & hardened webhooks</b><br /><sub>Native <code>curl -T</code> and <code>/raw/</code> endpoints; Feishu, DingTalk, Bark, and HMAC-SHA256 webhooks with SSRF protection.</sub></td>
-<td width="33%" valign="top"><b>Own your data</b><br /><sub>Local, S3, OneDrive, WebDAV, and OpenDAL storage on infrastructure you control.</sub></td>
-</tr>
-</table>
+<details>
+<summary>View sending and admin screenshots</summary>
 
-## From sharing to administration
+| Send | Dashboard |
+| --- | --- |
+| ![Send screen](./.github/images/readme/send.webp) | ![Admin dashboard](./.github/images/readme/dashboard.webp) |
+| **File management** | **Site settings** |
+| ![File management](./.github/images/readme/files.webp) | ![System settings](./.github/images/readme/settings.webp) |
 
-<table>
-<tr>
-<td width="50%"><img src="./.github/images/readme/send.webp" alt="File sharing screen" /></td>
-<td width="50%"><img src="./.github/images/readme/dashboard.webp" alt="Admin dashboard" /></td>
-</tr>
-</table>
+</details>
 
-<table>
-<tr>
-<td width="33%"><img src="./.github/images/readme/login.webp" alt="Admin login" /></td>
-<td width="33%"><img src="./.github/images/readme/files.webp" alt="File management" /></td>
-<td width="33%"><img src="./.github/images/readme/settings.webp" alt="System settings" /></td>
-</tr>
-</table>
+## Administration and contributions
 
-<div align="center">
+**New in 2.12.0:** FileCodeBox validates settings when you save them. Saved storage passwords, keys, and session tokens are no longer displayed. Leave a field blank to keep its value, enter a replacement, or explicitly select clear and save to remove it. Protect your database and backups.
 
-`FastAPI`　`Vue 3`　`SQLite`　`Docker`　`Web Crypto`　`WebRTC`　`MCP 2.0`　`S3`　`WebDAV`　`Dark Mode`
+[Setup and upgrades](https://fcb-docs.aiuo.net/en/guide/getting-started) · [Security settings](https://fcb-docs.aiuo.net/en/guide/security) · [Changelog](./docs/en/changelog.md) · [Open an issue](https://github.com/vastsa/FileCodeBox/issues/new/choose) · [Report a security issue](./SECURITY.md)
 
-</div>
-
-## Learn more
-
-- [Getting started](https://fcb-docs.aiuo.net/en/guide/getting-started) · deployment, setup, and upgrades
-- [Storage](https://fcb-docs.aiuo.net/en/guide/storage) · local and object storage
-- [Security](https://fcb-docs.aiuo.net/en/guide/security) · rate limits, sessions, and access protection
-- [API reference](https://fcb-docs.aiuo.net/en/api/) · upload, retrieval, and administration
-- [Default 2026 theme](https://github.com/vastsa/FileCodeBoxNext) · [2024 theme](https://github.com/vastsa/FileCodeBoxFronted)
-
-## Contributing
-
-[Issues](https://github.com/vastsa/FileCodeBox/issues/new/choose) and pull requests are welcome. FileCodeBox is released under [LGPL-3.0](./LICENSE).
-
-## Disclaimer
-
-Use FileCodeBox only for lawful file and text sharing. Do not upload, store, or distribute illegal, infringing, or unauthorized content. Operators are responsible for deployment security, data compliance, and content moderation.
-
-<div align="center">
-
-**If FileCodeBox helps you, consider leaving a Star.**
-
-</div>
+Pull requests are welcome. FileCodeBox is licensed under [LGPL-3.0](./LICENSE). Use it only for lawful sharing. Do not upload, store, or distribute illegal, infringing, or unauthorized content. Operators are responsible for security, data compliance, and content moderation.
