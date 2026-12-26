@@ -5,7 +5,7 @@ ARG FRONTEND_2024_REF=6dfc4aab9357f61c8ad8d02635d209dccc31bc03
 ARG FRONTEND_2023_REF=81ec1cb2b525d805064dafcdedc544ba1286e29b
 
 # 2026 uses pnpm 11; keep the legacy builders on their own toolchains.
-FROM --platform=$BUILDPLATFORM node:24-alpine AS locker-builder
+FROM --platform=$BUILDPLATFORM node:26-alpine AS locker-builder
 ARG FRONTEND_2026_REF
 RUN apk add --no-cache git && npm install --global pnpm@11.18.0
 WORKDIR /build/fronted-2026
@@ -16,7 +16,7 @@ RUN git init && git remote add origin https://github.com/vastsa/FileCodeBoxNext.
 
 # 第一阶段：构建前端主题
 # 前端产物与 CPU 架构无关，使用原生构建平台避免在 QEMU 中运行 Node/pnpm。
-FROM --platform=$BUILDPLATFORM node:24-alpine AS frontend-builder
+FROM --platform=$BUILDPLATFORM node:26-alpine AS frontend-builder
 
 ARG FRONTEND_2024_REF
 ARG FRONTEND_2023_REF
